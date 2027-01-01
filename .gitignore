@@ -1,0 +1,16 @@
+# Binaries & build outputs
+/bin/
+/dist/
+/silo-plugin-miru
+/plugin-*
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local env & IDE
+.env
+.env.local
+.DS_Store
+.idea/
+.vscode/
