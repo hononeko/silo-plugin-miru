@@ -1,0 +1,143 @@
+name: Release Plugin Binaries
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Show the next version and its release notes without releasing
+        type: boolean
+        default: false
+
+concurrency:
+  group: cd-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+    permissions:
+      contents: read
+
+  plan:
+    name: Plan Release
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      version_tag: ${{ steps.version.outputs.version-tag }}
+      version_raw: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        uses: hononeko/actions/version@v1
+        with:
+          tag-prefix: v
+
+      - name: Release notes
+        uses: hononeko/actions/release-notes@v1
+        with:
+          previous-tag: ${{ steps.version.outputs.previous-tag }}
+          tag: ${{ steps.version.outputs.version-tag }}
+          summary: Release notes for ${{ steps.version.outputs.version-tag }}
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: release-notes.md
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION_TAG: ${{ steps.version.outputs.version-tag }}
+          VERSION_TYPE: ${{ steps.version.outputs.version-type }}
+        run: |
+          release=true
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::notice::Dry run: not releasing $VERSION_TAG"; release=false
+          elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::notice::Releases are published from main only"; release=false
+          elif [ "$VERSION_TYPE" = "none" ]; then
+            release=false
+          else
+            git fetch -q origin main --tags
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+              echo "::warning::$GITHUB_SHA is no longer the tip of main; the newer push releases instead"; release=false
+            elif git rev-parse -q --verify "refs/tags/$VERSION_TAG" >/dev/null; then
+              echo "::warning::$VERSION_TAG already exists; not releasing it again"; release=false
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build & Publish Silo Plugin Release
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION_TAG: ${{ needs.plan.outputs.version_tag }}
+      VERSION_RAW: ${{ needs.plan.outputs.version_raw }}
+      GOWORK: "off"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Build Multi-Platform Silo Plugin Binaries
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.version=${VERSION_RAW}"
+
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            OS="${target%/*}"
+            ARCH="${target#*/}"
+            echo "==> Building plugin-${OS}-${ARCH} (version ${VERSION_RAW})..."
+            GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="$LDFLAGS" -o "dist/plugin-${OS}-${ARCH}" ./cmd/silo-plugin-miru
+          done
+
+          (cd dist && sha256sum plugin-* > checksums.txt)
+
+      - name: Attest Build Provenance (Sigstore)
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/plugin-*
+
+      - name: Export Silo Sigstore Bundle
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE_PATH" dist/plugin.sigstore.json
+
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION_TAG" --target "$GITHUB_SHA" --title "$VERSION_TAG" --notes-file release-notes.md dist/plugin-* dist/checksums.txt dist/plugin.sigstore.json
