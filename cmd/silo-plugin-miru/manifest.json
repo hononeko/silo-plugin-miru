@@ -1,0 +1,178 @@
+{
+  "plugin_id": "hononeko.miru",
+  "version": "0.1.0",
+  "checksum": "__CHECKSUM__",
+  "silo_api_version": "v1",
+  "category": "Monitoring/Miru",
+  "stay_running": false,
+  "supported_platforms": [
+    { "os": "linux", "arch": "amd64" },
+    { "os": "linux", "arch": "arm64" },
+    { "os": "darwin", "arch": "arm64" }
+  ],
+  "presentation": {
+    "display_name": "Miru Companion",
+    "summary": "Bidirectional issue tracking and real-time catalog/session event push for Miru.",
+    "homepage_url": "https://hononeko.app/miru/",
+    "source_url": "https://github.com/hononeko/silo-plugin-miru",
+    "support_url": "https://github.com/hononeko/silo-plugin-miru/issues",
+    "changelog_url": "https://github.com/hononeko/silo-plugin-miru/releases",
+    "publisher_name": "hononeko",
+    "publisher_url": "https://github.com/hononeko",
+    "license_spdx": "MIT"
+  },
+  "metadata": {
+    "configuration_check": true
+  },
+  "capabilities": [
+    {
+      "type": "issue_tracker.v1",
+      "id": "miru",
+      "display_name": "Miru",
+      "description": "Mirrors Silo reported issues, status updates, and comments bidirectionally with Miru.",
+      "issue_tracker": {
+        "api_key_optional": false,
+        "base_url_optional": false,
+        "matches_reporters_by_email": true,
+        "categories": [],
+        "relays_messages": true,
+        "reports_status_generations": true
+      },
+      "config_schema": [
+        {
+          "key": "connection",
+          "title": "Miru Issue Tracker",
+          "description": "Connect to a Miru inbound webhook endpoint scoped to this Silo server with reported_issues enabled.",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"allow_private_urls\":{\"type\":\"boolean\"}},\"required\":[\"endpoint_id\"],\"additionalProperties\":false}",
+          "admin_form": {
+            "fields": [
+              {
+                "key": "endpoint_id",
+                "label": "Miru Inbound Endpoint ID",
+                "description": "UUID of the Miru inbound webhook endpoint bound to this Silo server (with reported_issues enabled).",
+                "control": "ADMIN_FORM_CONTROL_TEXT",
+                "required": true,
+                "placeholder": "00000000-0000-4000-8000-000000000000"
+              },
+              {
+                "key": "auth_mode",
+                "label": "Authentication mode",
+                "description": "Match the auth mode configured on the Miru inbound endpoint.",
+                "control": "ADMIN_FORM_CONTROL_SELECT",
+                "default_value": "hmac_sha256",
+                "options": [
+                  { "value": "hmac_sha256", "label": "HMAC-SHA256 (recommended)" },
+                  { "value": "bearer_token", "label": "Bearer token" }
+                ]
+              },
+              {
+                "key": "allow_private_urls",
+                "label": "Allow private/LAN Miru URLs",
+                "description": "Permit loopback, RFC 1918, and internal Docker/Kubernetes Miru addresses.",
+                "control": "ADMIN_FORM_CONTROL_SWITCH",
+                "default_value": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "type": "event_consumer.v1",
+      "id": "miru-events",
+      "display_name": "Miru Real-Time Event Push",
+      "description": "Pushes signed catalog, scan, and playback session wakeups to Miru's inbound webhook receiver.",
+      "subscriptions": [
+        "catalog.library.changed",
+        "catalog.item.changed",
+        "scan.completed",
+        "session.started",
+        "session.paused",
+        "session.resumed",
+        "session.stopped"
+      ]
+    }
+  ],
+  "global_config_schema": [
+    {
+      "key": "event_push",
+      "title": "Miru Event Push",
+      "description": "Optional real-time catalog and session wakeup push into Miru's ADR-006 inbound webhook receiver.",
+      "required": false,
+      "check_before_save": true,
+      "destination_fields": ["miru_base_url", "endpoint_id"],
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"miru_base_url\":{\"type\":\"string\",\"maxLength\":2048},\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"webhook_secret\":{\"type\":\"string\",\"maxLength\":1024},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"push_catalog_events\":{\"type\":\"boolean\"},\"push_session_events\":{\"type\":\"boolean\"},\"allow_private_urls\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "enabled",
+            "label": "Enable event push",
+            "description": "Forward Silo catalog, scan, and session events to Miru's inbound webhook receiver.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "miru_base_url",
+            "label": "Miru Base URL",
+            "description": "Base URL of your Miru instance (for example https://miru.example.com or http://miru:8080).",
+            "placeholder": "https://miru.example.com",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "endpoint_id",
+            "label": "Miru Inbound Endpoint ID",
+            "description": "UUID of the Miru inbound webhook endpoint (classifier: silo) bound to this Silo server.",
+            "placeholder": "00000000-0000-4000-8000-000000000000",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "webhook_secret",
+            "label": "Miru Webhook Secret",
+            "description": "Secret issued by Miru for this inbound webhook endpoint.",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "secret": true,
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "auth_mode",
+            "label": "Authentication mode",
+            "description": "Match the auth mode configured on the Miru inbound endpoint.",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "hmac_sha256",
+            "options": [
+              { "value": "hmac_sha256", "label": "HMAC-SHA256 (recommended)" },
+              { "value": "bearer_token", "label": "Bearer token" }
+            ],
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "push_catalog_events",
+            "label": "Push library & scan changes",
+            "description": "Forward catalog.library.changed, catalog.item.changed, and scan.completed wakeups.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true,
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "push_session_events",
+            "label": "Push playback session events",
+            "description": "Forward session.started, session.paused, session.resumed, and session.stopped wakeups.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true,
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          },
+          {
+            "key": "allow_private_urls",
+            "label": "Allow private/LAN Miru URLs",
+            "description": "Permit loopback, RFC 1918, and internal Docker/Kubernetes Miru addresses.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true,
+            "show_when": [{ "field": "enabled", "equals": ["true"] }]
+          }
+        ]
+      }
+    }
+  ]
+}
