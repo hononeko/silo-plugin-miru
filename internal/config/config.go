@@ -3,11 +3,13 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/types/known/structpb"
@@ -32,7 +34,27 @@ const (
 	maxURLBytes = 2048
 )
 
-var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var (
+	uuidPattern           = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	nonCanonicalIPv4Label = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)$`)
+
+	extraReservedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "This host on this network" (routes to loopback on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Shared Address Space
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved / Broadcast
+		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 Well-Known NAT64 Prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 Local-Use NAT64 Prefix
+		netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only Address Block
+		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo Tunneling
+		netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	}
+)
 
 // TrackerSettings holds parsed and validated issue_tracker.v1 connection fields.
 type TrackerSettings struct {
@@ -84,27 +106,35 @@ func ParseTrackerConnection(conn *pluginv1.TrackerConnection) TrackerSettings {
 	}
 
 	cfg := structMap(conn.GetConfig())
-	if v, ok := boolField(cfg, "allow_private_urls"); ok {
+	if v, present, err := strictBoolField(cfg, "allow_private_urls"); err != nil {
+		out.AllowPrivateURLs = false // Fail closed when an invalid type is provided.
+		out.FieldErrors["allow_private_urls"] = err.Error()
+	} else if present {
 		out.AllowPrivateURLs = v
 	}
 
-	if rawMode, ok := stringField(cfg, "auth_mode"); ok && rawMode != "" {
-		mode, err := parseAuthMode(rawMode)
-		if err != nil {
-			out.FieldErrors["auth_mode"] = err.Error()
+	if rawMode, present, err := strictStringField(cfg, "auth_mode"); err != nil {
+		out.FieldErrors["auth_mode"] = err.Error()
+	} else if present && strings.TrimSpace(rawMode) != "" {
+		mode, parseErr := parseAuthMode(rawMode)
+		if parseErr != nil {
+			out.FieldErrors["auth_mode"] = parseErr.Error()
 		} else {
 			out.AuthMode = mode
 		}
 	}
 
-	rawEndpoint, _ := stringField(cfg, "endpoint_id")
-	endpointID := strings.ToLower(strings.TrimSpace(rawEndpoint))
-	if endpointID == "" {
-		out.FieldErrors["endpoint_id"] = "Miru inbound endpoint ID is required."
-	} else if !uuidPattern.MatchString(endpointID) {
-		out.FieldErrors["endpoint_id"] = "Must be a valid UUID (for example 00000000-0000-4000-8000-000000000000)."
+	if rawEndpoint, _, err := strictStringField(cfg, "endpoint_id"); err != nil {
+		out.FieldErrors["endpoint_id"] = err.Error()
 	} else {
-		out.EndpointID = endpointID
+		endpointID := strings.ToLower(strings.TrimSpace(rawEndpoint))
+		if endpointID == "" {
+			out.FieldErrors["endpoint_id"] = "Miru inbound endpoint ID is required."
+		} else if !uuidPattern.MatchString(endpointID) {
+			out.FieldErrors["endpoint_id"] = "Must be a valid UUID (for example 00000000-0000-4000-8000-000000000000)."
+		} else {
+			out.EndpointID = endpointID
+		}
 	}
 
 	baseURL, urlErr := NormalizeMiruBaseURL(conn.GetBaseUrl(), out.AllowPrivateURLs)
@@ -139,7 +169,7 @@ func ParseEventPushConfig(entries []*pluginv1.ConfigEntry) EventPushSettings {
 	out := EventPushSettings{
 		AuthMode:          AuthModeHMACSHA256,
 		PushCatalogEvents: true,
-		PushSessionEvents: true,
+		PushSessionEvents: false,
 		AllowPrivateURLs:  true,
 		FieldErrors:       map[string]string{},
 	}
@@ -155,67 +185,93 @@ func ParseEventPushConfig(entries []*pluginv1.ConfigEntry) EventPushSettings {
 		return out
 	}
 
-	if v, ok := boolField(rawCfg, "enabled"); ok {
+	if v, present, err := strictBoolField(rawCfg, "enabled"); err != nil {
+		out.FieldErrors["enabled"] = err.Error()
+	} else if present {
 		out.Enabled = v
 	}
-	if v, ok := boolField(rawCfg, "push_catalog_events"); ok {
+	if v, present, err := strictBoolField(rawCfg, "push_catalog_events"); err != nil {
+		out.FieldErrors["push_catalog_events"] = err.Error()
+	} else if present {
 		out.PushCatalogEvents = v
 	}
-	if v, ok := boolField(rawCfg, "push_session_events"); ok {
+	if v, present, err := strictBoolField(rawCfg, "push_session_events"); err != nil {
+		out.FieldErrors["push_session_events"] = err.Error()
+	} else if present {
 		out.PushSessionEvents = v
 	}
-	if v, ok := boolField(rawCfg, "allow_private_urls"); ok {
+	if v, present, err := strictBoolField(rawCfg, "allow_private_urls"); err != nil {
+		out.AllowPrivateURLs = false // Fail closed on invalid type.
+		out.FieldErrors["allow_private_urls"] = err.Error()
+	} else if present {
 		out.AllowPrivateURLs = v
 	}
 
-	if rawMode, ok := stringField(rawCfg, "auth_mode"); ok && rawMode != "" {
-		mode, err := parseAuthMode(rawMode)
-		if err != nil {
-			out.FieldErrors["auth_mode"] = err.Error()
+	if rawMode, present, err := strictStringField(rawCfg, "auth_mode"); err != nil {
+		out.FieldErrors["auth_mode"] = err.Error()
+	} else if present && strings.TrimSpace(rawMode) != "" {
+		mode, parseErr := parseAuthMode(rawMode)
+		if parseErr != nil {
+			out.FieldErrors["auth_mode"] = parseErr.Error()
 		} else {
 			out.AuthMode = mode
 		}
 	}
 
-	rawURL, _ := stringField(rawCfg, "miru_base_url")
-	rawEndpoint, _ := stringField(rawCfg, "endpoint_id")
-	rawSecret, _ := stringField(rawCfg, "webhook_secret")
+	rawURL, _, urlTypeErr := strictStringField(rawCfg, "miru_base_url")
+	rawEndpoint, _, epTypeErr := strictStringField(rawCfg, "endpoint_id")
+	rawSecret, _, secTypeErr := strictStringField(rawCfg, "webhook_secret")
 
 	if !out.Enabled {
 		// Still store normalized non-empty fields without failing validation so admins can disable cleanly.
-		if normalized, err := NormalizeMiruBaseURL(rawURL, out.AllowPrivateURLs); err == nil {
-			out.MiruBaseURL = normalized
+		if urlTypeErr == nil {
+			if normalized, err := NormalizeMiruBaseURL(rawURL, out.AllowPrivateURLs); err == nil {
+				out.MiruBaseURL = normalized
+			}
 		}
-		if ep := strings.ToLower(strings.TrimSpace(rawEndpoint)); uuidPattern.MatchString(ep) {
-			out.EndpointID = ep
+		if epTypeErr == nil {
+			if ep := strings.ToLower(strings.TrimSpace(rawEndpoint)); uuidPattern.MatchString(ep) {
+				out.EndpointID = ep
+			}
 		}
-		out.WebhookSecret = strings.TrimSpace(rawSecret)
+		if secTypeErr == nil {
+			out.WebhookSecret = strings.TrimSpace(rawSecret)
+		}
 		return out
 	}
 
-	normalizedURL, urlErr := NormalizeMiruBaseURL(rawURL, out.AllowPrivateURLs)
-	if urlErr != nil {
+	if urlTypeErr != nil {
+		out.FieldErrors["miru_base_url"] = urlTypeErr.Error()
+	} else if normalizedURL, urlErr := NormalizeMiruBaseURL(rawURL, out.AllowPrivateURLs); urlErr != nil {
 		out.FieldErrors["miru_base_url"] = urlErr.Error()
 	} else {
 		out.MiruBaseURL = normalizedURL
 	}
 
-	endpointID := strings.ToLower(strings.TrimSpace(rawEndpoint))
-	if endpointID == "" {
-		out.FieldErrors["endpoint_id"] = "Miru inbound endpoint ID is required when event push is enabled."
-	} else if !uuidPattern.MatchString(endpointID) {
-		out.FieldErrors["endpoint_id"] = "Must be a valid UUID."
+	if epTypeErr != nil {
+		out.FieldErrors["endpoint_id"] = epTypeErr.Error()
 	} else {
-		out.EndpointID = endpointID
+		endpointID := strings.ToLower(strings.TrimSpace(rawEndpoint))
+		if endpointID == "" {
+			out.FieldErrors["endpoint_id"] = "Miru inbound endpoint ID is required when event push is enabled."
+		} else if !uuidPattern.MatchString(endpointID) {
+			out.FieldErrors["endpoint_id"] = "Must be a valid UUID."
+		} else {
+			out.EndpointID = endpointID
+		}
 	}
 
-	secret := strings.TrimSpace(rawSecret)
-	if secret == "" {
-		out.FieldErrors["webhook_secret"] = "Miru webhook secret is required when event push is enabled."
-	} else if containsControlChar(secret) {
-		out.FieldErrors["webhook_secret"] = "Webhook secret must not contain control characters."
+	if secTypeErr != nil {
+		out.FieldErrors["webhook_secret"] = secTypeErr.Error()
 	} else {
-		out.WebhookSecret = secret
+		secret := strings.TrimSpace(rawSecret)
+		if secret == "" {
+			out.FieldErrors["webhook_secret"] = "Miru webhook secret is required when event push is enabled."
+		} else if containsControlChar(secret) {
+			out.FieldErrors["webhook_secret"] = "Webhook secret must not contain control characters."
+		} else {
+			out.WebhookSecret = secret
+		}
 	}
 
 	return out
@@ -224,8 +280,8 @@ func ParseEventPushConfig(entries []*pluginv1.ConfigEntry) EventPushSettings {
 // NormalizeMiruBaseURL validates and normalizes a Miru base URL:
 //   - Requires http or https scheme and non-empty host.
 //   - Rejects embedded userinfo, query strings, fragments, and control characters.
-//   - Lowercases scheme and host, strips default ports (:80, :443), trims trailing slashes.
-//   - Rejects private/loopback/link-local literal IPs and localhost when allowPrivate is false.
+//   - Lowercases scheme and host, strips trailing DNS dot, strips default ports (:80, :443), trims trailing slashes.
+//   - Rejects non-canonical IPv4 literals (octal, hex, short integer) and private/loopback/reserved literals when allowPrivate is false.
 func NormalizeMiruBaseURL(raw string, allowPrivate bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -254,10 +310,14 @@ func NormalizeMiruBaseURL(raw string, allowPrivate bool) (string, error) {
 		return "", fmt.Errorf("miru base URL must not include a query string or fragment")
 	}
 
-	hostname := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	hostname := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if hostname == "" {
 		return "", fmt.Errorf("miru base URL must include a hostname")
 	}
+	if isNonCanonicalIPv4Host(hostname) {
+		return "", fmt.Errorf("miru base URL must use a standard hostname or dotted-quad IPv4 address")
+	}
+
 	port := u.Port()
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
@@ -284,8 +344,24 @@ func CanonicalNamespace(normalizedBaseURL, endpointID string) string {
 	return strings.TrimRight(normalizedBaseURL, "/") + "#" + strings.ToLower(strings.TrimSpace(endpointID))
 }
 
+// ContainsSecret reports whether text contains any non-empty secret verbatim or
+// in common URL-escaped or base64-encoded variants.
+func ContainsSecret(text string, secrets ...string) bool {
+	if text == "" {
+		return false
+	}
+	for _, secret := range secrets {
+		for _, variant := range secretVariants(secret) {
+			if strings.Contains(text, variant) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IsSafeWebLink reports whether raw is an absolute http/https URL that carries
-// none of the provided secret strings.
+// none of the provided secret strings (verbatim or encoded).
 func IsSafeWebLink(raw string, secrets ...string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || containsControlChar(trimmed) {
@@ -295,27 +371,23 @@ func IsSafeWebLink(raw string, secrets ...string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return false
 	}
-	for _, secret := range secrets {
-		if s := strings.TrimSpace(secret); s != "" && strings.Contains(trimmed, s) {
-			return false
-		}
-	}
-	return true
+	return !ContainsSecret(trimmed, secrets...)
 }
 
-// Redact replaces every occurrence of any non-empty secret in text with "[REDACTED]".
+// Redact replaces every occurrence of any non-empty secret (and its URL-escaped
+// or base64-encoded forms) in text with "[REDACTED]".
 func Redact(text string, secrets ...string) string {
 	out := text
 	for _, secret := range secrets {
-		if s := strings.TrimSpace(secret); s != "" {
-			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		for _, variant := range secretVariants(secret) {
+			out = strings.ReplaceAll(out, variant, "[REDACTED]")
 		}
 	}
 	return out
 }
 
 // IsPrivateAddr reports whether an IP address is loopback, private, link-local,
-// multicast, unspecified, or CGNAT (100.64.0.0/10).
+// multicast, unspecified, CGNAT, NAT64, or another reserved/special-use block.
 func IsPrivateAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	if !addr.IsValid() {
@@ -325,14 +397,68 @@ func IsPrivateAddr(addr netip.Addr) bool {
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
 	}
-	if addr.Is4() {
-		b := addr.As4()
-		// RFC 6598 Shared Address Space (100.64.0.0/10) and benchmark (198.18.0.0/15).
-		if (b[0] == 100 && b[1]&0xc0 == 64) || (b[0] == 198 && b[1]&0xfe == 18) {
+	for _, prefix := range extraReservedPrefixes {
+		if prefix.Contains(addr) {
 			return true
 		}
 	}
 	return false
+}
+
+func secretVariants(secret string) []string {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return nil
+	}
+	variants := []string{s}
+	if qe := url.QueryEscape(s); qe != "" && qe != s {
+		variants = append(variants, qe)
+	}
+	if pe := url.PathEscape(s); pe != "" && pe != s {
+		variants = append(variants, pe)
+	}
+	if len(s) >= 8 {
+		b64 := base64.StdEncoding.EncodeToString([]byte(s))
+		variants = append(variants, b64)
+		if raw := base64.RawStdEncoding.EncodeToString([]byte(s)); raw != b64 {
+			variants = append(variants, raw)
+		}
+		if rawURL := base64.RawURLEncoding.EncodeToString([]byte(s)); rawURL != b64 {
+			variants = append(variants, rawURL)
+		}
+	}
+	return variants
+}
+
+func isNonCanonicalIPv4Host(hostname string) bool {
+	if _, err := netip.ParseAddr(hostname); err == nil {
+		return false
+	}
+	if strings.Contains(hostname, ":") {
+		return false
+	}
+	labels := strings.Split(hostname, ".")
+	if len(labels) == 0 || len(labels) > 4 {
+		return false
+	}
+	allNumeric := true
+	hasNonCanonical := false
+	for _, label := range labels {
+		if !nonCanonicalIPv4Label.MatchString(label) {
+			allNumeric = false
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(label), "0x") || (len(label) > 1 && label[0] == '0') {
+			hasNonCanonical = true
+		}
+		if n, err := strconv.ParseUint(label, 0, 64); err != nil || n > 255 {
+			hasNonCanonical = true
+		}
+	}
+	if !allNumeric {
+		return false
+	}
+	return len(labels) < 4 || hasNonCanonical
 }
 
 func isPrivateHostLiteral(hostname string) bool {
@@ -364,28 +490,34 @@ func structMap(s *structpb.Struct) map[string]any {
 	return s.AsMap()
 }
 
-func stringField(m map[string]any, key string) (string, bool) {
+func strictStringField(m map[string]any, key string) (string, bool, error) {
 	if m == nil {
-		return "", false
+		return "", false, nil
 	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return "", false
+	v, exists := m[key]
+	if !exists || v == nil {
+		return "", false, nil
 	}
 	s, ok := v.(string)
-	return s, ok
+	if !ok {
+		return "", true, fmt.Errorf("%s must be a string", key)
+	}
+	return s, true, nil
 }
 
-func boolField(m map[string]any, key string) (bool, bool) {
+func strictBoolField(m map[string]any, key string) (bool, bool, error) {
 	if m == nil {
-		return false, false
+		return false, false, nil
 	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return false, false
+	v, exists := m[key]
+	if !exists || v == nil {
+		return false, false, nil
 	}
 	b, ok := v.(bool)
-	return b, ok
+	if !ok {
+		return false, true, fmt.Errorf("%s must be a boolean", key)
+	}
+	return b, true, nil
 }
 
 func containsControlChar(s string) bool {

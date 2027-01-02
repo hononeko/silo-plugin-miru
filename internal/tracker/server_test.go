@@ -127,8 +127,12 @@ func TestTrackerEndToEndLifecycleAndPrivacy(t *testing.T) {
 	if err != nil || createResp.GetOutcome() != outcomeCreated || createResp.GetExternalId() != "miru-iss-1" {
 		t.Fatalf("CreateIssue failed: (%+v, %v)", createResp, err)
 	}
-	if strings.Contains(capturedCreateRaw, "/mnt/secret-nas-path") || strings.Contains(capturedCreateRaw, "library_root") || strings.Contains(capturedCreateRaw, "libraryRoot") {
-		t.Fatalf("CreateIssue leaked library_root into payload: %s", capturedCreateRaw)
+	if strings.Contains(capturedCreateRaw, "/mnt/secret-nas-path") ||
+		strings.Contains(capturedCreateRaw, "library_root") ||
+		strings.Contains(capturedCreateRaw, "libraryRoot") ||
+		strings.Contains(capturedCreateRaw, "lib-tv") ||
+		strings.Contains(capturedCreateRaw, "TV Shows") {
+		t.Fatalf("CreateIssue leaked library_root or library_id/library_name into payload: %s", capturedCreateRaw)
 	}
 
 	// FindIssue
@@ -141,7 +145,7 @@ func TestTrackerEndToEndLifecycleAndPrivacy(t *testing.T) {
 		t.Fatalf("FindIssue failed: (%+v, %v)", findResp, err)
 	}
 
-	// GetIssues — includes status_generation, redacts secrets in notes, marks omitted IDs retry
+	// GetIssues — includes status_generation, redacts secrets in notes, marks omitted IDs error per proto
 	batchResp, err := server.GetIssues(ctx, &pluginv1.GetTrackerIssuesRequest{
 		CapabilityId: config.CapabilityIssueTracker,
 		Connection:   conn,
@@ -157,8 +161,8 @@ func TestTrackerEndToEndLifecycleAndPrivacy(t *testing.T) {
 	if strings.Contains(st0.GetNote(), testTrackerToken) {
 		t.Fatalf("secret leaked in state note: %q", st0.GetNote())
 	}
-	if st1.GetOutcome() != outcomeRetry {
-		t.Fatalf("expected omitted ID outcome=retry, got %+v", st1)
+	if st1.GetOutcome() != outcomeError {
+		t.Fatalf("expected omitted ID outcome=error, got %+v", st1)
 	}
 
 	// SetIssueStatus
@@ -312,14 +316,35 @@ func TestTrackerErrorSemanticsAndNothingFiled(t *testing.T) {
 		}
 	}
 
-	// 503 on CreateIssue -> retry + Retry-After + nothing_filed=true.
+	// 503 on CreateIssue: proxy 503 sets nothing_filed=false; Miru leader-only 503 sets nothing_filed=true.
 	statusCode = http.StatusServiceUnavailable
-	r503, _ := server.CreateIssue(ctx, &pluginv1.CreateTrackerIssueRequest{
+	responseBody = `{"detail":"Upstream gateway timeout"}`
+	r503Proxy, _ := server.CreateIssue(ctx, &pluginv1.CreateTrackerIssueRequest{
 		Connection: conn,
 		Issue:      &pluginv1.TrackerIssue{SiloIssueId: "s-1"},
 	})
-	if r503.GetOutcome() != outcomeRetry || r503.GetRetryAfterSeconds() != defaultRetrySecs || !r503.GetNothingFiled() {
-		t.Fatalf("503 CreateIssue unexpected: %+v", r503)
+	if r503Proxy.GetOutcome() != outcomeRetry || r503Proxy.GetRetryAfterSeconds() != defaultRetrySecs || r503Proxy.GetNothingFiled() {
+		t.Fatalf("proxy 503 CreateIssue expected nothing_filed=false, got %+v", r503Proxy)
+	}
+
+	responseBody = `{"detail":"Native issue tracker writes are only accepted by the active leader instance."}`
+	r503Leader, _ := server.CreateIssue(ctx, &pluginv1.CreateTrackerIssueRequest{
+		Connection: conn,
+		Issue:      &pluginv1.TrackerIssue{SiloIssueId: "s-1"},
+	})
+	if r503Leader.GetOutcome() != outcomeRetry || !r503Leader.GetNothingFiled() {
+		t.Fatalf("leader-only 503 CreateIssue expected nothing_filed=true, got %+v", r503Leader)
+	}
+
+	// 302 redirect on CreateIssue -> retry + nothing_filed=true + clear message
+	statusCode = http.StatusFound
+	responseBody = ``
+	r302, _ := server.CreateIssue(ctx, &pluginv1.CreateTrackerIssueRequest{
+		Connection: conn,
+		Issue:      &pluginv1.TrackerIssue{SiloIssueId: "s-1"},
+	})
+	if r302.GetOutcome() != outcomeRetry || !r302.GetNothingFiled() || !strings.Contains(strings.ToLower(r302.GetMessage()), "redirect") {
+		t.Fatalf("302 CreateIssue unexpected: %+v", r302)
 	}
 
 	// Invalid capability_id & invalid connection guards across RPCs.
@@ -329,17 +354,20 @@ func TestTrackerErrorSemanticsAndNothingFiled(t *testing.T) {
 	if tr, _ := server.TestConnection(ctx, &pluginv1.TestTrackerConnectionRequest{Connection: nil}); tr.GetOk() {
 		t.Fatalf("expected nil connection to fail TestConnection")
 	}
-	if gs, _ := server.GetIssues(ctx, &pluginv1.GetTrackerIssuesRequest{Connection: nil, ExternalIds: []string{"a", "b"}}); len(gs.GetStates()) != 2 || gs.GetStates()[0].GetOutcome() != outcomeRetry {
-		t.Fatalf("expected invalid connection GetIssues to mark all retry, got %+v", gs)
+	if gs, _ := server.GetIssues(ctx, &pluginv1.GetTrackerIssuesRequest{Connection: nil, ExternalIds: []string{"a", "b"}}); len(gs.GetStates()) != 2 || gs.GetStates()[0].GetOutcome() != outcomeError {
+		t.Fatalf("expected invalid connection GetIssues to mark all error, got %+v", gs)
 	}
-	if gm, _ := server.GetMessages(ctx, &pluginv1.GetTrackerMessagesRequest{Connection: conn, ExternalId: ""}); gm.GetOutcome() != outcomeMissing {
-		t.Fatalf("expected empty external_id GetMessages -> missing, got %+v", gm)
-	}
-	if ss, _ := server.SetIssueStatus(ctx, &pluginv1.SetTrackerIssueStatusRequest{Connection: conn, ExternalId: ""}); ss.GetOutcome() != outcomeMissing {
-		t.Fatalf("expected empty external_id SetIssueStatus -> missing, got %+v", ss)
-	}
-	if pm, _ := server.PostMessage(ctx, &pluginv1.PostTrackerMessageRequest{Connection: conn, ExternalId: ""}); pm.GetOutcome() != outcomeMissing {
-		t.Fatalf("expected empty external_id PostMessage -> missing, got %+v", pm)
+	// Path-traversal external_ids are rejected before reaching HTTP.
+	for _, badExt := range []string{"", ".", "..", "a/b", "a\\b", "bad\x00id"} {
+		if gm, _ := server.GetMessages(ctx, &pluginv1.GetTrackerMessagesRequest{Connection: conn, ExternalId: badExt}); gm.GetOutcome() != outcomeMissing {
+			t.Fatalf("expected bad external_id %q GetMessages -> missing, got %+v", badExt, gm)
+		}
+		if ss, _ := server.SetIssueStatus(ctx, &pluginv1.SetTrackerIssueStatusRequest{Connection: conn, ExternalId: badExt}); ss.GetOutcome() != outcomeMissing {
+			t.Fatalf("expected bad external_id %q SetIssueStatus -> missing, got %+v", badExt, ss)
+		}
+		if pm, _ := server.PostMessage(ctx, &pluginv1.PostTrackerMessageRequest{Connection: conn, ExternalId: badExt}); pm.GetOutcome() != outcomeMissing {
+			t.Fatalf("expected bad external_id %q PostMessage -> missing, got %+v", badExt, pm)
+		}
 	}
 
 	// Closed server triggers transport error path (nothing_filed=false on CreateIssue).
@@ -351,7 +379,150 @@ func TestTrackerErrorSemanticsAndNothingFiled(t *testing.T) {
 	if netResp.GetOutcome() != outcomeRetry || netResp.GetNothingFiled() {
 		t.Fatalf("network error CreateIssue expected retry+nothing_filed=false, got %+v", netResp)
 	}
-	if gs, _ := server.GetIssues(ctx, &pluginv1.GetTrackerIssuesRequest{Connection: conn, ExternalIds: []string{"x"}}); len(gs.GetStates()) != 1 || gs.GetStates()[0].GetOutcome() != outcomeRetry {
-		t.Fatalf("network error GetIssues expected retry state, got %+v", gs)
+	if gs, _ := server.GetIssues(ctx, &pluginv1.GetTrackerIssuesRequest{Connection: conn, ExternalIds: []string{"x"}}); len(gs.GetStates()) != 1 || gs.GetStates()[0].GetOutcome() != outcomeError {
+		t.Fatalf("network error GetIssues expected error state, got %+v", gs)
+	}
+}
+
+func TestSanitizeUTF16BoundsAndPreservesSiloFooter(t *testing.T) {
+	// Realistic composed Silo message > 2000 UTF-16 units with emoji (surrogate pairs) and control chars.
+	longEmoji := strings.Repeat("🎬", 1100) // 2200 UTF-16 code units!
+	composed := "Audio problem\x07\n" + longEmoji + "\nSilo issue iss-999"
+	bounded := sanitizeTrackerIssueMessage(composed, maxMessageUTF16)
+
+	if utf16Len(bounded) > maxMessageUTF16 {
+		t.Fatalf("bounded message UTF-16 length = %d, want <= %d", utf16Len(bounded), maxMessageUTF16)
+	}
+	if !strings.HasSuffix(bounded, "\nSilo issue iss-999") {
+		t.Fatalf("bounded message did not preserve Silo issue footer: %q", bounded[max(0, len(bounded)-40):])
+	}
+	if strings.ContainsRune(bounded, '\x07') {
+		t.Fatalf("control character was not stripped")
+	}
+
+	// Single-line field truncation & PostMessage multiline UTF-16 bounding.
+	longTitle := strings.Repeat("A", 400)
+	if got := sanitizeSingleLine(longTitle, maxTitleUTF16); utf16Len(got) != maxTitleUTF16 {
+		t.Fatalf("title UTF-16 len = %d, want %d", utf16Len(got), maxTitleUTF16)
+	}
+	if got := sanitizeMultiline(longEmoji, maxMessageUTF16); utf16Len(got) > maxMessageUTF16 {
+		t.Fatalf("multiline UTF-16 len = %d, want <= %d", utf16Len(got), maxMessageUTF16)
+	}
+	if got := sanitizeTrackerIssueMessage(longEmoji, maxMessageUTF16); utf16Len(got) > maxMessageUTF16 || !strings.HasSuffix(got, truncationEllipsis) {
+		t.Fatalf("footerless long message unexpected: len=%d", utf16Len(got))
+	}
+
+	// GetIssues handles canceled context and unrecognized status on outcome=found -> outcome=error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"states":[{"externalId":"iss-bad-status","outcome":"found","status":"unknown_wire"}]}`))
+	}))
+	defer srv.Close()
+	trackerSrv := NewServer(miruclient.NewWithHTTPClient("0.1.0", srv.Client(), time.Now))
+	conn := makeTrackerConn(t, srv.URL)
+
+	badStatusResp, _ := trackerSrv.GetIssues(context.Background(), &pluginv1.GetTrackerIssuesRequest{
+		Connection:  conn,
+		ExternalIds: []string{"iss-bad-status"},
+	})
+	if len(badStatusResp.GetStates()) != 1 || badStatusResp.GetStates()[0].GetOutcome() != outcomeError {
+		t.Fatalf("expected unrecognized status to map to outcome=error, got %+v", badStatusResp)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledResp, _ := trackerSrv.GetIssues(canceledCtx, &pluginv1.GetTrackerIssuesRequest{
+		Connection:  conn,
+		ExternalIds: []string{"iss-1", "iss-2"},
+	})
+	if len(canceledResp.GetStates()) != 2 || canceledResp.GetStates()[0].GetOutcome() != outcomeError {
+		t.Fatalf("expected canceled GetIssues to mark states error, got %+v", canceledResp)
+	}
+}
+
+func TestTrackerEdgeContracts(t *testing.T) {
+	var seenFilingUnconfirmed bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		base := "/api/v1/webhooks/inbound/" + testTrackerEndpoint + "/issue-tracker"
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == base+"/issues":
+			var body miruclient.CreateTrackerIssueRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenFilingUnconfirmed = body.FilingUnconfirmed
+			_, _ = w.Write([]byte(`{"outcome":"created","externalId":"iss-unconfirmed","status":"open"}`))
+		case r.Method == http.MethodPost && r.URL.Path == base+"/issues/iss-kept/status":
+			_, _ = w.Write([]byte(`{"outcome":"done","status":"open","message":"Kept open by policy"}`))
+		case r.Method == http.MethodGet && r.URL.Path == base+"/issues/iss-exp/messages":
+			_, _ = w.Write([]byte(`{"outcome":"cursor_expired","resumeCursor":"12","messages":[{"externalMessageId":"m-1","siloMessageId":"sm-echo","authorDisplayName":"Admin","body":"Internal","reporterVisible":false,"createdAtMs":1700000000000}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == base+"/issues/iss-dup/messages":
+			_, _ = w.Write([]byte(`{"outcome":"found","externalMessageId":"m-dup"}`))
+		case r.Method == http.MethodPost && r.URL.Path == base+"/issues/iss-gone/messages":
+			_, _ = w.Write([]byte(`{"outcome":"missing","message":"Issue removed"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s := NewServer(miruclient.NewWithHTTPClient("0.1.0", srv.Client(), time.Now))
+	conn := makeTrackerConn(t, srv.URL)
+	ctx := context.Background()
+
+	// CreateIssue forwards filing_unconfirmed = true.
+	cr, err := s.CreateIssue(ctx, &pluginv1.CreateTrackerIssueRequest{
+		Connection: conn,
+		Issue: &pluginv1.TrackerIssue{
+			SiloIssueId:       "s-u1",
+			FilingRef:         "ref-u1",
+			FilingUnconfirmed: true,
+		},
+	})
+	if err != nil || cr.GetOutcome() != outcomeCreated || !seenFilingUnconfirmed {
+		t.Fatalf("CreateIssue filing_unconfirmed failed: resp=%+v seen=%v err=%v", cr, seenFilingUnconfirmed, err)
+	}
+
+	// SetIssueStatus preserves Miru's kept status ("open" when Silo requested "resolved").
+	sr, err := s.SetIssueStatus(ctx, &pluginv1.SetTrackerIssueStatusRequest{
+		Connection: conn,
+		ExternalId: "iss-kept",
+		Status:     "resolved",
+	})
+	if err != nil || sr.GetOutcome() != outcomeDone || sr.GetStatus() != "open" {
+		t.Fatalf("SetIssueStatus kept-status failed: resp=%+v err=%v", sr, err)
+	}
+
+	// GetMessages maps cursor_expired + resume_cursor + silo_message_id echo + reporter_visible=false.
+	gm, err := s.GetMessages(ctx, &pluginv1.GetTrackerMessagesRequest{
+		Connection: conn,
+		ExternalId: "iss-exp",
+		Cursor:     "1",
+		Limit:      25,
+	})
+	if err != nil || gm.GetOutcome() != outcomeExpired || gm.GetResumeCursor() != "12" || len(gm.GetMessages()) != 1 {
+		t.Fatalf("GetMessages cursor_expired failed: resp=%+v err=%v", gm, err)
+	}
+	msg := gm.GetMessages()[0]
+	if msg.GetSiloMessageId() != "sm-echo" || msg.GetReporterVisible() {
+		t.Fatalf("GetMessages message fields unexpected: %+v", msg)
+	}
+
+	// PostMessage handles idempotent "found" and HTTP-200 JSON "missing".
+	pmFound, err := s.PostMessage(ctx, &pluginv1.PostTrackerMessageRequest{
+		Connection: conn,
+		ExternalId: "iss-dup",
+		Message:    &pluginv1.TrackerMessage{SiloMessageId: "sm-dup", Body: "hello"},
+	})
+	if err != nil || pmFound.GetOutcome() != outcomeFound || pmFound.GetExternalMessageId() != "m-dup" {
+		t.Fatalf("PostMessage found failed: resp=%+v err=%v", pmFound, err)
+	}
+
+	pmMissing, err := s.PostMessage(ctx, &pluginv1.PostTrackerMessageRequest{
+		Connection: conn,
+		ExternalId: "iss-gone",
+		Message:    &pluginv1.TrackerMessage{SiloMessageId: "sm-gone", Body: "hello"},
+	})
+	if err != nil || pmMissing.GetOutcome() != outcomeMissing {
+		t.Fatalf("PostMessage HTTP-200 missing failed: resp=%+v err=%v", pmMissing, err)
 	}
 }

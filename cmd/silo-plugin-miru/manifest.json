@@ -13,13 +13,15 @@
   "presentation": {
     "display_name": "Miru Companion",
     "summary": "Bidirectional issue tracking and real-time catalog/session event push for Miru.",
+    "description_markdown": "Connects Silo to [Miru](https://hononeko.app/miru/) with two optional capabilities:\n\n- **Bidirectional Issue Tracking (`issue_tracker.v1`):** Mirrors Silo reported issues, monotonic status updates, admin notes, and reporter comments with Miru.\n- **Real-Time Event Push (`event_consumer.v1`):** Sends signed catalog, scan, and playback session wakeups to Miru's inbound webhook receiver.",
+    "setup_markdown": "1. In **Miru → Admin → Integrations**, click **Pair companion plugin** on your Silo card (recommended when using an unscoped Silo admin key).\n2. Or pair manually: in **Miru → Admin → Webhooks**, create a Silo-bound inbound endpoint (`classifier: silo`, auth `hmac_sha256` with `miru_v1` or `bearer_token` — do not reuse Silo's `silo_v1` server notification channel), then paste your Miru base URL, Endpoint ID, and secret into **Settings → Issues → Issue trackers** and optional **Miru Event Push** settings.",
     "homepage_url": "https://hononeko.app/miru/",
     "source_url": "https://github.com/hononeko/silo-plugin-miru",
     "support_url": "https://github.com/hononeko/silo-plugin-miru/issues",
     "changelog_url": "https://github.com/hononeko/silo-plugin-miru/releases",
     "publisher_name": "hononeko",
     "publisher_url": "https://github.com/hononeko",
-    "license_spdx": "MIT"
+    "license_spdx": "Apache-2.0"
   },
   "metadata": {
     "configuration_check": true
@@ -57,11 +59,11 @@
               {
                 "key": "auth_mode",
                 "label": "Authentication mode",
-                "description": "Match the auth mode configured on the Miru inbound endpoint.",
+                "description": "Match the auth mode on the Miru inbound endpoint (uses miru_v1 HMAC or bearer_token; silo_v1 server notification channels are not compatible).",
                 "control": "ADMIN_FORM_CONTROL_SELECT",
                 "default_value": "hmac_sha256",
                 "options": [
-                  { "value": "hmac_sha256", "label": "HMAC-SHA256 (recommended)" },
+                  { "value": "hmac_sha256", "label": "HMAC-SHA256 — miru_v1 (recommended)" },
                   { "value": "bearer_token", "label": "Bearer token" }
                 ]
               },
@@ -100,8 +102,8 @@
       "description": "Optional real-time catalog and session wakeup push into Miru's ADR-006 inbound webhook receiver.",
       "required": false,
       "check_before_save": true,
-      "destination_fields": ["miru_base_url", "endpoint_id"],
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"miru_base_url\":{\"type\":\"string\",\"maxLength\":2048},\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"webhook_secret\":{\"type\":\"string\",\"maxLength\":1024},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"push_catalog_events\":{\"type\":\"boolean\"},\"push_session_events\":{\"type\":\"boolean\"},\"allow_private_urls\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+      "destination_fields": ["miru_base_url", "endpoint_id", "allow_private_urls"],
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"miru_base_url\":{\"type\":\"string\",\"maxLength\":2048},\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"webhook_secret\":{\"type\":\"string\",\"maxLength\":1024},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"push_catalog_events\":{\"type\":\"boolean\"},\"push_session_events\":{\"type\":\"boolean\"},\"allow_private_urls\":{\"type\":\"boolean\"}},\"if\":{\"properties\":{\"enabled\":{\"const\":true}},\"required\":[\"enabled\"]},\"then\":{\"required\":[\"miru_base_url\",\"endpoint_id\",\"webhook_secret\"]},\"additionalProperties\":false}",
       "admin_form": {
         "fields": [
           {
@@ -138,11 +140,11 @@
           {
             "key": "auth_mode",
             "label": "Authentication mode",
-            "description": "Match the auth mode configured on the Miru inbound endpoint.",
+            "description": "Match the auth mode on the Miru inbound endpoint (uses miru_v1 HMAC or bearer_token; silo_v1 server notification channels are not compatible).",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "hmac_sha256",
             "options": [
-              { "value": "hmac_sha256", "label": "HMAC-SHA256 (recommended)" },
+              { "value": "hmac_sha256", "label": "HMAC-SHA256 — miru_v1 (recommended)" },
               { "value": "bearer_token", "label": "Bearer token" }
             ],
             "show_when": [{ "field": "enabled", "equals": ["true"] }]
@@ -158,9 +160,9 @@
           {
             "key": "push_session_events",
             "label": "Push playback session events",
-            "description": "Forward session.started, session.paused, session.resumed, and session.stopped wakeups.",
+            "description": "Forward session.started, session.paused, session.resumed, and session.stopped wakeups (requires Miru with live_sessions topic support).",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
-            "default_value": true,
+            "default_value": false,
             "show_when": [{ "field": "enabled", "equals": ["true"] }]
           },
           {

@@ -42,11 +42,12 @@ Versions follow the rules shared by all hononeko repositories in [`hononeko/acti
 .
 ├── .githooks/
 │   └── commit-msg                      # Conventional Commits check
-├── cmd/silo-plugin-miru/               # Entrypoint & embedded manifest.json
+├── cmd/
+│   ├── gen-catalog/                    # Silo third-party plugin catalog JSON generator
+│   └── silo-plugin-miru/               # Entrypoint & embedded manifest.json
 ├── docs/architecture/
 │   └── adr-001-plugin-architecture.md  # Plugin architecture & contract ADR
 ├── internal/                           # Config, Miru HTTP client, tracker & event handlers
-├── catalog/                            # Third-party Silo plugin repository manifest
 ├── AGENTS.md                           # This file
 └── README.md
 ```

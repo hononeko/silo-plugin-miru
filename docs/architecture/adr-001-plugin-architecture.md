@@ -77,14 +77,15 @@ Direct inspection of `Silo-Server/silo-server@main` and `Silo-Server/silo-plugin
 `silo-plugin-miru` never holds a Miru `ADMIN` API key or session cookie. Every call targets an ADR-006 inbound webhook endpoint bound to `(source_type = "silo", source_instance_id = <serverId>)` and scoped by `allowed_topics`:
 
 - **Auth modes:**
-  - `hmac_sha256` (**recommended default** when Miru configures `MIRU_ENCRYPTION_KEY`): sends `X-Miru-Timestamp` (Unix seconds) + `X-Miru-Signature-256: sha256=<64-hex>` (`MIRU_V1`).
+  - `hmac_sha256` (**recommended default** when Miru configures `MIRU_ENCRYPTION_KEY`): sends `X-Miru-Timestamp` (Unix seconds) + `X-Miru-Signature-256: sha256=<64-hex>` (`MIRU_V1`). Note: Silo's native server notification channels use `SILO_V1` (`X-Silo-Signature`), so the companion plugin uses a dedicated `MIRU_V1` (or `bearer_token`) ADR-006 inbound endpoint rather than reusing a `SILO_V1` server channel.
   - `bearer_token` (**zero-encryption-key fallback**): sends `Authorization: Bearer <secret>`.
 - **Exact HMAC signing strings (matching Miru's `InboundWebhookCredentialVerifier.kt`):**
   - **Issue tracker routes (`/api/v1/webhooks/inbound/{endpointId}/issue-tracker/*`, `bindRequestTargetToHmac = true`):**
     ```text
-    payload = "<unix_seconds>.<UPPERCASE_HTTP_METHOD> <path_and_raw_query>." || rawBodyBytes
+    payload = "<unix_seconds>.<UPPERCASE_HTTP_METHOD> <canonical_api_path_and_raw_query>." || rawBodyBytes
     sig     = "sha256=" + hex(HMAC-SHA256(secret_utf8, payload))
     ```
+    When Miru is hosted behind a path-stripping reverse proxy (`https://host/subpath`), the plugin signs the canonical Miru Ktor target (`/api/v1/webhooks/inbound/...`) rather than the external subpath prefix so HMAC verification succeeds after prefix stripping.
     Example (`GET` with query string and empty body):
     `1767312000.GET /api/v1/webhooks/inbound/<endpointId>/issue-tracker/issues/<extId>/messages?cursor=0&limit=50.`
   - **Inbound event webhook (`POST /api/v1/webhooks/inbound/{endpointId}`, `bindRequestTargetToHmac = false`):**
@@ -113,8 +114,8 @@ Direct inspection of `Silo-Server/silo-server@main` and `Silo-Server/silo-plugin
   2. `event_consumer.v1` (`id: "miru-events"`):
      - `subscriptions`: `catalog.library.changed`, `catalog.item.changed`, `scan.completed`, `session.started`, `session.paused`, `session.resumed`, `session.stopped`.
 - **Global config (`global_config_schema[0]`, `key: "event_push"`):**
-  - `check_before_save: true`, `destination_fields: ["miru_base_url", "endpoint_id"]`
-  - Fields: `enabled` (default `false`), `miru_base_url`, `endpoint_id`, `webhook_secret` (`secret: true`), `auth_mode` (`hmac_sha256` | `bearer_token`), `push_catalog_events` (default `true`), `push_session_events` (default `true`), `allow_private_urls` (default `true`).
+  - `check_before_save: true` (advisory UI metadata; `json_schema` also enforces conditional `if/then` required fields when `enabled: true`), `destination_fields: ["miru_base_url", "endpoint_id", "allow_private_urls"]`
+  - Fields: `enabled` (default `false`), `miru_base_url`, `endpoint_id`, `webhook_secret` (`secret: true`), `auth_mode` (`hmac_sha256` | `bearer_token`), `push_catalog_events` (default `true`), `push_session_events` (default `false` so older Miru releases without `live_sessions` do not fall back to `FallbackAll`; enabled automatically by Miru Phase 1B pairing), `allow_private_urls` (default `true`).
 
 ---
 
@@ -128,9 +129,9 @@ All calls share a stateless HTTP client with connect timeout `5 s`, request time
 |---|---|---|
 | `Validate(conn)` | *(local only — zero network)* | Validates `base_url` (`http`/`https`, valid host, no userinfo, private-IP policy), non-empty `api_key`, UUIDv4 `config.endpoint_id`, valid `config.auth_mode`. Returns canonical `tracker_namespace = "<scheme>://<lower_host[:non_default_port]><trimmed_path>#<lower_endpoint_id>"` (never includes `api_key`). |
 | `TestConnection(conn)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/test` | Empty JSON `{}`. `200 {ok:true}` → `ok=true`; `401/403/409/503` → `ok=false` with redacted one-sentence message. |
-| `CreateIssue(conn, issue)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues` | Maps `TrackerIssue` → Miru `CreateTrackerIssueRequestDto`. **Strips `TrackerVersion.library_root`**. Uses `filing_ref` (fallback `silo_issue_id`) and forwards `filing_unconfirmed`. Maps `outcome`, `external_id`, `external_url`, `status`, `retry_after_seconds`, `nothing_filed`. |
+| `CreateIssue(conn, issue)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues` | Maps `TrackerIssue` → Miru `CreateTrackerIssueRequestDto`. **Strips `TrackerVersion.library_root` and omits `library_id`/`library_name`**. Sanitizes control chars and bounds `message` to Miru's 2,000 UTF-16 limit while preserving the trailing `Silo issue <id>` footer. Uses `filing_ref` (fallback `silo_issue_id`) and forwards `filing_unconfirmed`. |
 | `FindIssue(conn, issue)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/find` | Same sanitized DTO. Miru fences absent `filing_ref` as `SETTLED` and answers `found` / `not_found` / `retry`. |
-| `GetIssues(conn, ids)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/batch` | Sends up to 100 `externalIds`; maps `status`, `updated_at`, `status_generation`, `note`. Any omitted ID is mapped to `outcome = "retry"`. |
+| `GetIssues(conn, ids)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/batch` | Sends up to 100 `externalIds`; maps `status`, `updated_at`, `status_generation`, `note`. Any omitted ID, unrecognized status, or request error is mapped to `outcome = "error"` per `issue_tracker.proto`. |
 | `SetIssueStatus(conn, extId, status, gen, opId)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/{externalId}/status` | Sends `{status, generation, operationId}`; returns `done` (preserving Miru's kept `status`), `missing`, or `retry`. |
 | `PostMessage(conn, extId, msg)` | `POST /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/{externalId}/messages` | Sends `{siloMessageId, seq, authorRole, authorDisplayName, body, createdAtMs}`; returns `posted`, `found`, `missing`, `rejected`, or `retry`. |
 | `GetMessages(conn, extId, cursor, limit)` | `GET /api/v1/webhooks/inbound/{epId}/issue-tracker/issues/{externalId}/messages?cursor=...&limit=...` | URL-escapes `externalId` & query params; signs exact request target. Maps `ok`, `missing`, `cursor_expired` (`resume_cursor`), `retry`, and each `TrackerInboundMessage`. |
@@ -139,11 +140,13 @@ All calls share a stateless HTTP client with connect timeout `5 s`, request time
 
 | Miru HTTP Status / Error | Plugin RPC Outcome | `nothing_filed` (`CreateIssue`) |
 |---|---|---|
-| `200 OK` (valid JSON) | Pass through Miru `outcome` & fields | From Miru JSON |
+| `200 OK` (valid JSON) | Pass through Miru `outcome` & fields (including `outcome: "missing"` from `IssueTrackerReceiverService`) | From Miru JSON |
+| `3xx` redirect (refused) | `"retry"` with redirect diagnostic message | `true` |
 | `401` / `403` | `"retry"` with redacted credential/scope hint | `true` |
-| `404` | Only `"missing"` if Miru JSON explicitly returns `outcome: "missing"`; otherwise `"retry"` (prevents false detaches from proxy 404s) | `true` |
+| `404` | Only `"missing"` if JSON explicitly returns `outcome: "missing"`; otherwise `"retry"` (prevents false detaches from proxy 404s) | `true` |
 | `409` (reported issues disabled in Miru) | `"retry"`, `retry_after_seconds = 300` | `true` |
-| `429` / `503` (rate limit / standby follower) | `"retry"`, `retry_after_seconds = parseRetryAfter(resp, 30)` | `true` |
+| `429` (rate limit) | `"retry"`, `retry_after_seconds = parseRetryAfter(resp, 30)` | `true` |
+| `503` (standby follower / proxy) | `"retry"`, `retry_after_seconds = parseRetryAfter(resp, 30)` | `true` only when detail confirms Miru leader-only rejection; otherwise `false` |
 | `400` / `413` / `422` | `PostMessage`: `"rejected"`; `CreateIssue`: `"held"` | `true` |
 | Other `5xx` / timeout / connection reset | `"retry"` (write outcome unknown) | `false` |
 
@@ -179,25 +182,25 @@ Miru's existing `SiloInboundWebhookClassifier` (`classifierKey = "silo"`) alread
 ```
 
 - **Pre-save test (`ConfigurationChecks.TestConfiguration`):**
-  - Validates staged `event_push` config (`miru_base_url`, `endpoint_id`, `auth_mode`, `webhook_secret` when `enabled == true`).
-  - When `enabled == true`, POSTs `{"event":"ping","test":true,"source":"silo-plugin-miru","plugin_version":"..."}` and requires HTTP `200 OK` (Miru `TestPing`).
+  - Validates staged `event_push` config (`miru_base_url`, `endpoint_id`, `auth_mode`, `webhook_secret` when `enabled == true`), returning both `field_errors` and a concrete top-level `message`.
+  - When `enabled == true`, POSTs `{"event":"ping","test":true,"source":"silo-plugin-miru","plugin_version":"..."}` and strictly verifies HTTP `200 OK` with Miru's `InboundWebhookReceiptResponse` (`status == "test_ping"` and matching `endpointId`).
   - When `enabled == false`, validates cleanly with `ok = true` and zero network calls.
 - **Delivery & backoff rules:**
   - HTTP timeout is `7 s` (inside Silo's `10 s` per-event timeout so Miru latency never starves Silo's 4 shared delivery slots).
   - Disabled config or disabled category toggle (`push_catalog_events` / `push_session_events`) → return `nil` immediately.
   - `200` / `202` → `nil` (success).
-  - `400` / `401` / `403` / `413` → log redacted warning and return `nil` (don't burn retries on permanent misconfig).
+  - `3xx` / `400` / `401` / `403` / `405` / `413` / `415` → log redacted warning and return `nil` (don't burn retries on permanent misconfig or redirects).
   - `429` / `5xx` / transport error → return error so Silo's outbox retries (`10 s → 30 s → 1 m → 3 m → 15 m`).
 
 ---
 
 ## 6. Miru-Side Follow-Up Scope (Minimal)
 
-Because Miru `MRU-380` and `MRU-382` already ship the entire issue-tracker receiver and `"silo"` catalog classifier, **Phase 1A works immediately against Miru `main` with zero Miru changes** for bidirectional issue tracking and `catalog.*` / `scan.completed` event nudges.
+Because Miru `MRU-380` and `MRU-382` already ship the entire issue-tracker receiver and `"silo"` catalog classifier, **Phase 1A works immediately against Miru `main` with zero Miru changes** for bidirectional issue tracking and `catalog.*` / `scan.completed` event nudges (with `push_session_events` defaulting to `false` until paired with Miru Phase 1B).
 
 Only two small, optional follow-up enhancements remain in `hononeko/miru` (**Phase 1B**):
-1. **`LIVE_SESSIONS` inbound topic:** Add `InboundWebhookTopic.LIVE_SESSIONS`, map `session.*` in `SiloInboundWebhookClassifier`, and wire a handler in `Application.kt` to wake `SessionReconciler`.
-2. **1-click companion plugin pairing UX:** Probe `GET /api/v2/admin/issue-trackers/available` & `GET /api/v2/admin/plugins/installations`, create/reuse a Silo-bound ADR-006 endpoint, configure+test `POST /api/v2/admin/issue-trackers` and `PUT /api/v2/admin/plugins/installations/{id}/config` (warning before displacing an active Seerr tracker, respecting `env_managed`, and falling back to copyable manual fields for scoped keys).
+1. **`LIVE_SESSIONS` inbound topic:** Add `InboundWebhookTopic.LIVE_SESSIONS`, map `session.*` in `SiloInboundWebhookClassifier`, and wire a handler in `InboundWebhookRuntimeComponents.kt` to wake `SessionReconciler`.
+2. **1-click companion plugin pairing UX:** Probe `GET /api/v2/admin/issue-trackers/available`, `GET /api/v2/admin/issue-settings`, & `GET /api/v2/admin/plugins/installations`, create/update a dedicated companion ADR-006 endpoint (`MIRU_V1` or `bearer_token`, distinct from Silo's `SILO_V1` server notification channels), configure+test `POST`/`PATCH /api/v2/admin/issue-trackers` + `PATCH /api/v2/admin/issue-settings` and `PUT /api/v2/admin/plugins/installations/{id}/config` (warning before displacing an active Seerr tracker, respecting `env_managed`, and falling back to copyable manual steps for scoped keys).
 
 ---
 
@@ -209,8 +212,9 @@ Deferred until `silo-server` implements `RuntimeHost.{GetCatalogStats,ListLibrar
 
 ## 8. Packaging, Releases & Trust
 
-- **Artifacts per tag (`vX.Y.Z`):** `plugin-linux-amd64`, `plugin-linux-arm64`, `plugin-darwin-arm64` (`CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w -X main.version=..."`), `checksums.txt`, and `plugin.sigstore.json` (SLSA provenance attestation via `actions/attest-build-provenance`, pinned by SHA).
-- **Third-party Silo plugin catalog:** `catalog/manifest.json` updated on release so Silo admins can add `hononeko/silo-plugin-miru` as a custom plugin repository and receive advisory Sigstore-verified updates.
+- **Artifacts per release (`vX.Y.Z`):** `plugin-linux-amd64`, `plugin-linux-arm64`, `plugin-darwin-arm64` (`CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w -X main.version=..."`), `checksums.txt`, `plugin.sigstore.json` (SLSA provenance attestation via `actions/attest-build-provenance`, pinned by SHA), and `catalog.json`.
+- **Third-party Silo plugin catalog:** `cmd/gen-catalog` publishes `manifest.json` to the dedicated `catalog` branch (`https://raw.githubusercontent.com/hononeko/silo-plugin-miru/catalog/manifest.json`) and attaches `catalog.json` to each GitHub Release.
+- **Silo advisory Sigstore verification:** Silo's `pluginsig.AdvisoryPolicy` requires Fulcio `SourceRepositoryRef == "refs/tags/v<version>"`. Tag-pushed releases (`on: push: tags: ["v*"]`) publish `bundle_url` in the catalog so Silo verifies `signature_state = "verified"`; automatic `main`-push releases omit `bundle_url` from the catalog JSON so Silo records `unsigned` rather than `invalid`.
 
 ---
 

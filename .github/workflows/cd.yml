@@ -3,6 +3,7 @@ name: Release Plugin Binaries
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -28,8 +29,9 @@ jobs:
       contents: read
     outputs:
       release: ${{ steps.decide.outputs.release }}
-      version_tag: ${{ steps.version.outputs.version-tag }}
-      version_raw: ${{ steps.version.outputs.version }}
+      version_tag: ${{ steps.decide.outputs.version_tag }}
+      version_raw: ${{ steps.decide.outputs.version_raw }}
+      is_tag_release: ${{ steps.decide.outputs.is_tag_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -39,16 +41,40 @@ jobs:
 
       - name: Version
         id: version
+        if: github.ref_type != 'tag'
         uses: hononeko/actions/version@v1
         with:
           tag-prefix: v
 
+      - name: Resolve version outputs
+        id: resolved
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          CALC_TAG: ${{ steps.version.outputs.version-tag }}
+          CALC_RAW: ${{ steps.version.outputs.version }}
+          CALC_PREV: ${{ steps.version.outputs.previous-tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            raw="${tag#v}"
+            prev="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
+            echo "version_tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "version_raw=$raw" >> "$GITHUB_OUTPUT"
+            echo "previous_tag=$prev" >> "$GITHUB_OUTPUT"
+          else
+            echo "version_tag=$CALC_TAG" >> "$GITHUB_OUTPUT"
+            echo "version_raw=$CALC_RAW" >> "$GITHUB_OUTPUT"
+            echo "previous_tag=$CALC_PREV" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Release notes
         uses: hononeko/actions/release-notes@v1
         with:
-          previous-tag: ${{ steps.version.outputs.previous-tag }}
-          tag: ${{ steps.version.outputs.version-tag }}
-          summary: Release notes for ${{ steps.version.outputs.version-tag }}
+          previous-tag: ${{ steps.resolved.outputs.previous_tag }}
+          tag: ${{ steps.resolved.outputs.version_tag }}
+          summary: Release notes for ${{ steps.resolved.outputs.version_tag }}
 
       - name: Upload release notes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -60,14 +86,23 @@ jobs:
         id: decide
         env:
           DRY_RUN: ${{ inputs.dry_run }}
-          VERSION_TAG: ${{ steps.version.outputs.version-tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION_TAG: ${{ steps.resolved.outputs.version_tag }}
+          VERSION_RAW: ${{ steps.resolved.outputs.version_raw }}
           VERSION_TYPE: ${{ steps.version.outputs.version-type }}
         run: |
+          set -euo pipefail
           release=true
+          is_tag=false
           if [ "$DRY_RUN" = "true" ]; then
             echo "::notice::Dry run: not releasing $VERSION_TAG"; release=false
+          elif [ "$REF_TYPE" = "tag" ]; then
+            is_tag=true
+            if ! [[ "$VERSION_RAW" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::warning::Tag $VERSION_TAG is not a valid semver tag; skipping release"; release=false
+            fi
           elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::notice::Releases are published from main only"; release=false
+            echo "::notice::Releases are published from main or v* tags only"; release=false
           elif [ "$VERSION_TYPE" = "none" ]; then
             release=false
           else
@@ -79,6 +114,9 @@ jobs:
             fi
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
+          echo "version_raw=$VERSION_RAW" >> "$GITHUB_OUTPUT"
+          echo "is_tag_release=$is_tag" >> "$GITHUB_OUTPUT"
 
   release:
     name: Build & Publish Silo Plugin Release
@@ -92,6 +130,7 @@ jobs:
     env:
       VERSION_TAG: ${{ needs.plan.outputs.version_tag }}
       VERSION_RAW: ${{ needs.plan.outputs.version_raw }}
+      IS_TAG_RELEASE: ${{ needs.plan.outputs.is_tag_release }}
       GOWORK: "off"
 
     steps:
@@ -130,7 +169,33 @@ jobs:
       - name: Export Silo Sigstore Bundle
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
-        run: cp "$BUNDLE_PATH" dist/plugin.sigstore.json
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE_PATH" dist/plugin.sigstore.json
+
+      - name: Generate Silo Plugin Catalog Manifest
+        env:
+          REPO_URL: https://github.com/${{ github.repository }}
+          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.plan.outputs.version_tag }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Silo's pluginsig.AdvisoryPolicy requires Fulcio SourceRepositoryRef == "refs/tags/v<version>".
+          # Only publish bundle_url in the catalog when attested on a tag ref so main-push releases
+          # are recorded as unsigned rather than invalid in Silo.
+          bundle_asset=""
+          if [ "$IS_TAG_RELEASE" = "true" ]; then
+            bundle_asset="plugin.sigstore.json"
+          fi
+          go run ./cmd/gen-catalog \
+            --manifest cmd/silo-plugin-miru/manifest.json \
+            --version "$VERSION_RAW" \
+            --repo-url "$REPO_URL" \
+            --release-base-url "$RELEASE_BASE_URL" \
+            --checksums dist/checksums.txt \
+            --bundle-asset "$bundle_asset" \
+            --source-commit "$SOURCE_COMMIT" \
+            --output dist/catalog.json
 
       - name: Download release notes
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -140,4 +205,72 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$VERSION_TAG" --target "$GITHUB_SHA" --title "$VERSION_TAG" --notes-file release-notes.md dist/plugin-* dist/checksums.txt dist/plugin.sigstore.json
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG_RELEASE" = "true" ]; then
+            gh release create "$VERSION_TAG" \
+              --verify-tag \
+              --title "$VERSION_TAG" \
+              --notes-file release-notes.md \
+              dist/plugin-* \
+              dist/checksums.txt \
+              dist/plugin.sigstore.json \
+              dist/catalog.json
+          else
+            gh release create "$VERSION_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$VERSION_TAG" \
+              --notes-file release-notes.md \
+              dist/plugin-* \
+              dist/checksums.txt \
+              dist/plugin.sigstore.json \
+              dist/catalog.json
+          fi
+
+      - name: Publish Silo Plugin Catalog Branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          obj_format="$(git rev-parse --show-object-format)"
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          askpass="${work_dir}/askpass.sh"
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+
+          repo_dir="${work_dir}/catalog-repo"
+          mkdir -p "$repo_dir"
+          git -C "$repo_dir" init -q --object-format="$obj_format" -b catalog
+          git -C "$repo_dir" config user.name "github-actions[bot]"
+          git -C "$repo_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$repo_dir" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          rc=0
+          git -C "$repo_dir" ls-remote --exit-code --heads origin catalog >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git -C "$repo_dir" fetch -q --depth=1 origin catalog
+            git -C "$repo_dir" reset -q --hard FETCH_HEAD
+          elif [ "$rc" -ne 2 ]; then
+            echo "::error::Failed to query remote catalog branch (exit ${rc})"
+            exit "$rc"
+          fi
+
+          cp dist/catalog.json "${repo_dir}/manifest.json"
+          git -C "$repo_dir" add manifest.json
+          if git -C "$repo_dir" diff --cached --quiet; then
+            echo "Catalog manifest.json is already up to date for ${VERSION_TAG}."
+          else
+            git -C "$repo_dir" commit -q -m "chore(catalog): publish ${VERSION_TAG}"
+            git -C "$repo_dir" push origin HEAD:refs/heads/catalog
+          fi

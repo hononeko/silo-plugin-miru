@@ -15,7 +15,8 @@ type TrackerReporterDto struct {
 }
 
 // TrackerVersionDto mirrors Miru's IssueTrackerVersionDto.
-// Intentionally omits Silo's server-local library_root filesystem path.
+// Intentionally omits Silo's server-local library_root filesystem path as well
+// as library_id/library_name unless explicitly opted in.
 type TrackerVersionDto struct {
 	Resolution   string `json:"resolution,omitempty"`
 	Width        *int   `json:"width,omitempty"`
@@ -23,8 +24,6 @@ type TrackerVersionDto struct {
 	DynamicRange string `json:"dynamicRange,omitempty"`
 	VideoCodec   string `json:"videoCodec,omitempty"`
 	Edition      string `json:"edition,omitempty"`
-	LibraryID    string `json:"libraryId,omitempty"`
-	LibraryName  string `json:"libraryName,omitempty"`
 }
 
 // CreateTrackerIssueRequest mirrors Miru's CreateTrackerIssueRequestDto.
@@ -46,8 +45,6 @@ type CreateTrackerIssueRequest struct {
 	Version           *TrackerVersionDto  `json:"version,omitempty"`
 	Message           string              `json:"message"`
 	Reporter          *TrackerReporterDto `json:"reporter,omitempty"`
-	PlaybackSessionID string              `json:"playbackSessionId,omitempty"`
-	PositionMs        *int64              `json:"positionMs,omitempty"`
 	CreatedAtMs       *int64              `json:"createdAtMs,omitempty"`
 	FilingUnconfirmed bool                `json:"filingUnconfirmed"`
 }
@@ -153,6 +150,15 @@ type TrackerTestResponse struct {
 	Message          string `json:"message"`
 	SourceType       string `json:"sourceType"`
 	SourceInstanceID string `json:"sourceInstanceId"`
+}
+
+// InboundWebhookReceiptResponse mirrors Miru's InboundWebhookReceiptResponse
+// returned by POST /api/v1/webhooks/inbound/{endpointId}.
+type InboundWebhookReceiptResponse struct {
+	Status     string   `json:"status"`
+	EndpointID string   `json:"endpointId"`
+	Topics     []string `json:"topics"`
+	Relayed    bool     `json:"relayed"`
 }
 
 // InboundEventPayload is sent to Miru's POST /api/v1/webhooks/inbound/{endpointId}
