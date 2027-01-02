@@ -60,13 +60,17 @@ jobs:
             tag="$REF_NAME"
             raw="${tag#v}"
             prev="$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)"
-            echo "version_tag=$tag" >> "$GITHUB_OUTPUT"
-            echo "version_raw=$raw" >> "$GITHUB_OUTPUT"
-            echo "previous_tag=$prev" >> "$GITHUB_OUTPUT"
+            {
+              echo "version_tag=$tag"
+              echo "version_raw=$raw"
+              echo "previous_tag=$prev"
+            } >> "$GITHUB_OUTPUT"
           else
-            echo "version_tag=$CALC_TAG" >> "$GITHUB_OUTPUT"
-            echo "version_raw=$CALC_RAW" >> "$GITHUB_OUTPUT"
-            echo "previous_tag=$CALC_PREV" >> "$GITHUB_OUTPUT"
+            {
+              echo "version_tag=$CALC_TAG"
+              echo "version_raw=$CALC_RAW"
+              echo "previous_tag=$CALC_PREV"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Release notes
@@ -113,10 +117,12 @@ jobs:
               echo "::warning::$VERSION_TAG already exists; not releasing it again"; release=false
             fi
           fi
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
-          echo "version_raw=$VERSION_RAW" >> "$GITHUB_OUTPUT"
-          echo "is_tag_release=$is_tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "release=$release"
+            echo "version_tag=$VERSION_TAG"
+            echo "version_raw=$VERSION_RAW"
+            echo "is_tag_release=$is_tag"
+          } >> "$GITHUB_OUTPUT"
 
   release:
     name: Build & Publish Silo Plugin Release
