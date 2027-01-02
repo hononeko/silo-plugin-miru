@@ -23,7 +23,7 @@ jobs:
   plan:
     name: Plan Release
     needs: validate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -84,7 +84,7 @@ jobs:
     name: Build & Publish Silo Plugin Release
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       id-token: write
