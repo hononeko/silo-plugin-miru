@@ -6,7 +6,7 @@ on:
 jobs:
   test:
     name: Lint & Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -15,11 +15,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
       - name: Lint workflows and actions
         uses: hononeko/actions/lint-actions@v1
 
       - name: Lint Go
         uses: hononeko/actions/lint-go@v1
+
+      - name: Run go vet
+        env:
+          GOWORK: "off"
+        run: go vet ./...
 
       - name: Run unit tests with coverage
         env:
@@ -34,7 +45,7 @@ jobs:
 
   cross-compile:
     name: Compile (${{ matrix.os }}/${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: test
     permissions:
       contents: read

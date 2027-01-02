@@ -30,6 +30,7 @@ const (
 	DefaultEventTimeout = 7 * time.Second
 
 	dialTimeout      = 5 * time.Second
+	perIPDialCap     = 2 * time.Second
 	maxResponseBytes = 2 << 20 // 2 MiB
 	maxDetailRunes   = 280
 
@@ -48,12 +49,13 @@ type Endpoint struct {
 	AllowPrivateURLs bool
 }
 
-// HTTPError represents a non-2xx HTTP response returned by Miru.
+// HTTPError represents a non-2xx HTTP response returned by Miru without retaining
+// raw unredacted response bodies.
 type HTTPError struct {
 	StatusCode        int
 	Detail            string
+	Outcome           string
 	RetryAfterSeconds int32
-	Body              []byte
 }
 
 func (e *HTTPError) Error() string {
@@ -103,8 +105,21 @@ func NewWithHTTPClient(pluginVersion string, hc *http.Client, now func() time.Ti
 
 // SignRequest attaches Miru ADR-006 authentication headers to req.
 // When bindRequestTarget is true (issue tracker routes), the HMAC signs
-// "<ts>.<METHOD> <request_uri>." || rawBody; otherwise it signs "<ts>." || rawBody.
+// "<ts>.<METHOD> <canonical_api_target>." || rawBody, stripping any reverse-proxy
+// subpath prefix before /api/v1/webhooks/inbound/ so path-stripping proxies match
+// Miru's Ktor routing. Otherwise it signs "<ts>." || rawBody.
 func SignRequest(req *http.Request, ep Endpoint, rawBody []byte, now time.Time, bindRequestTarget bool) error {
+	return signRequestWithTarget(req, ep, rawBody, now, bindRequestTarget, canonicalMiruRequestURI(req.URL))
+}
+
+func signRequestWithTarget(
+	req *http.Request,
+	ep Endpoint,
+	rawBody []byte,
+	now time.Time,
+	bindRequestTarget bool,
+	canonicalURI string,
+) error {
 	secret := strings.TrimSpace(ep.Secret)
 	if secret == "" {
 		return errors.New("webhook secret is empty")
@@ -116,7 +131,7 @@ func SignRequest(req *http.Request, ep Endpoint, rawBody []byte, now time.Time, 
 		_, _ = mac.Write([]byte(ts))
 		_, _ = mac.Write([]byte("."))
 		if bindRequestTarget {
-			target := strings.ToUpper(req.Method) + " " + req.URL.RequestURI()
+			target := strings.ToUpper(req.Method) + " " + canonicalURI
 			_, _ = mac.Write([]byte(target))
 			_, _ = mac.Write([]byte("."))
 		}
@@ -133,32 +148,47 @@ func SignRequest(req *http.Request, ep Endpoint, rawBody []byte, now time.Time, 
 	}
 }
 
+func canonicalMiruRequestURI(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	raw := u.RequestURI()
+	const marker = "/api/v1/webhooks/inbound/"
+	if idx := strings.Index(raw, marker); idx > 0 {
+		return raw[idx:]
+	}
+	return raw
+}
+
 // TestTrackerConnection calls POST /api/v1/webhooks/inbound/{endpointId}/issue-tracker/test.
 func (c *Client) TestTrackerConnection(ctx context.Context, ep Endpoint) (TrackerTestResponse, error) {
 	var resp TrackerTestResponse
-	err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/test", nil, map[string]any{}, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/test", nil, map[string]any{}, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
 // CreateIssue calls POST /api/v1/webhooks/inbound/{endpointId}/issue-tracker/issues.
 func (c *Client) CreateIssue(ctx context.Context, ep Endpoint, req CreateTrackerIssueRequest) (CreateTrackerIssueResponse, error) {
 	var resp CreateTrackerIssueResponse
-	err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues", nil, req, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues", nil, req, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
 // FindIssue calls POST /api/v1/webhooks/inbound/{endpointId}/issue-tracker/issues/find.
 func (c *Client) FindIssue(ctx context.Context, ep Endpoint, req CreateTrackerIssueRequest) (FindTrackerIssueResponse, error) {
 	var resp FindTrackerIssueResponse
-	err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues/find", nil, req, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues/find", nil, req, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
 // GetIssues calls POST /api/v1/webhooks/inbound/{endpointId}/issue-tracker/issues/batch.
 func (c *Client) GetIssues(ctx context.Context, ep Endpoint, externalIDs []string) (GetTrackerIssuesResponse, error) {
 	var resp GetTrackerIssuesResponse
+	if externalIDs == nil {
+		externalIDs = []string{}
+	}
 	body := GetTrackerIssuesRequest{ExternalIDs: externalIDs}
-	err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues/batch", nil, body, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, trackerBasePath(ep.EndpointID)+"/issues/batch", nil, body, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
@@ -166,7 +196,7 @@ func (c *Client) GetIssues(ctx context.Context, ep Endpoint, externalIDs []strin
 func (c *Client) SetIssueStatus(ctx context.Context, ep Endpoint, externalID string, req SetTrackerIssueStatusRequest) (SetTrackerIssueStatusResponse, error) {
 	var resp SetTrackerIssueStatusResponse
 	path := trackerBasePath(ep.EndpointID) + "/issues/" + url.PathEscape(externalID) + "/status"
-	err := c.doJSON(ctx, ep, http.MethodPost, path, nil, req, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, path, nil, req, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
@@ -174,7 +204,7 @@ func (c *Client) SetIssueStatus(ctx context.Context, ep Endpoint, externalID str
 func (c *Client) PostMessage(ctx context.Context, ep Endpoint, externalID string, req PostTrackerMessageRequest) (PostTrackerMessageResponse, error) {
 	var resp PostTrackerMessageResponse
 	path := trackerBasePath(ep.EndpointID) + "/issues/" + url.PathEscape(externalID) + "/messages"
-	err := c.doJSON(ctx, ep, http.MethodPost, path, nil, req, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, path, nil, req, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
@@ -189,7 +219,7 @@ func (c *Client) GetMessages(ctx context.Context, ep Endpoint, externalID, curso
 	if limit > 0 {
 		query.Set("limit", strconv.Itoa(limit))
 	}
-	err := c.doJSON(ctx, ep, http.MethodGet, path, query, nil, true, DefaultTrackerTimeout, nil, &resp)
+	_, err := c.doJSON(ctx, ep, http.MethodGet, path, query, nil, true, DefaultTrackerTimeout, nil, &resp)
 	return resp, err
 }
 
@@ -202,7 +232,35 @@ func (c *Client) PushEvent(ctx context.Context, ep Endpoint, payload InboundEven
 		extraHeaders[headerMiruTest] = "true"
 	}
 	path := "/api/v1/webhooks/inbound/" + url.PathEscape(ep.EndpointID)
-	return c.doJSON(ctx, ep, http.MethodPost, path, nil, payload, false, DefaultEventTimeout, extraHeaders, nil)
+	_, err := c.doJSON(ctx, ep, http.MethodPost, path, nil, payload, false, DefaultEventTimeout, extraHeaders, nil)
+	return err
+}
+
+// TestEventPush sends a signed TestPing to POST /api/v1/webhooks/inbound/{endpointId}
+// and strictly verifies HTTP 200 OK with Miru's InboundWebhookReceiptResponse
+// ("status":"test_ping" and matching endpointId) so arbitrary 2xx web servers fail closed.
+func (c *Client) TestEventPush(ctx context.Context, ep Endpoint, payload InboundEventPayload) (InboundWebhookReceiptResponse, error) {
+	payload.Test = true
+	extraHeaders := map[string]string{
+		headerSiloEvent: payload.Event,
+		headerMiruTest:  "true",
+	}
+	path := "/api/v1/webhooks/inbound/" + url.PathEscape(ep.EndpointID)
+	var resp InboundWebhookReceiptResponse
+	statusCode, err := c.doJSON(ctx, ep, http.MethodPost, path, nil, payload, false, DefaultEventTimeout, extraHeaders, &resp)
+	if err != nil {
+		return InboundWebhookReceiptResponse{}, err
+	}
+	if statusCode != http.StatusOK {
+		return InboundWebhookReceiptResponse{}, fmt.Errorf("expected HTTP 200 OK from Miru test ping, got HTTP %d", statusCode)
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.Status), "test_ping") {
+		return InboundWebhookReceiptResponse{}, fmt.Errorf("unexpected Miru test ping status %q (expected test_ping)", resp.Status)
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.EndpointID), strings.TrimSpace(ep.EndpointID)) {
+		return InboundWebhookReceiptResponse{}, errors.New("miru test ping response did not match the configured endpoint ID")
+	}
+	return resp, nil
 }
 
 func (c *Client) doJSON(
@@ -216,7 +274,7 @@ func (c *Client) doJSON(
 	timeout time.Duration,
 	extraHeaders map[string]string,
 	dest any,
-) error {
+) (int, error) {
 	callCtx, cancel := withBoundedTimeout(ctx, timeout)
 	defer cancel()
 
@@ -225,13 +283,16 @@ func (c *Client) doJSON(
 		var err error
 		rawBody, err = json.Marshal(reqBody)
 		if err != nil {
-			return fmt.Errorf("encode request body: %w", err)
+			return 0, fmt.Errorf("encode request body: %w", err)
 		}
 	}
 
+	canonicalTarget := apiPath
 	fullURL := strings.TrimRight(ep.BaseURL, "/") + apiPath
 	if len(query) > 0 {
-		fullURL += "?" + query.Encode()
+		encoded := query.Encode()
+		canonicalTarget += "?" + encoded
+		fullURL += "?" + encoded
 	}
 
 	var bodyReader io.Reader
@@ -240,7 +301,7 @@ func (c *Client) doJSON(
 	}
 	req, err := http.NewRequestWithContext(callCtx, method, fullURL, bodyReader)
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return 0, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent())
@@ -252,34 +313,37 @@ func (c *Client) doJSON(
 			req.Header.Set(k, v)
 		}
 	}
-	if err := SignRequest(req, ep, rawBody, c.now(), bindRequestTarget); err != nil {
-		return fmt.Errorf("sign request: %w", err)
+	if err := signRequestWithTarget(req, ep, rawBody, c.now(), bindRequestTarget, canonicalTarget); err != nil {
+		return 0, fmt.Errorf("sign request: %w", err)
 	}
 
 	resp, err := c.httpClient(ep.AllowPrivateURLs).Do(req)
 	if err != nil {
-		return fmt.Errorf("call Miru: %s", config.Redact(err.Error(), ep.Secret))
+		return 0, fmt.Errorf("call Miru: %s", config.Redact(err.Error(), ep.Secret))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBytes, truncated, err := readBounded(resp.Body, maxResponseBytes)
 	if err != nil {
-		return fmt.Errorf("read Miru response: %s", config.Redact(err.Error(), ep.Secret))
+		return resp.StatusCode, fmt.Errorf("read Miru response: %s", config.Redact(err.Error(), ep.Secret))
 	}
 	if truncated {
-		return fmt.Errorf("miru response exceeded %d bytes", maxResponseBytes)
+		return resp.StatusCode, fmt.Errorf("miru response exceeded %d bytes", maxResponseBytes)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parseHTTPError(resp, respBytes, ep.Secret)
+		return resp.StatusCode, parseHTTPError(resp, respBytes, ep.Secret)
 	}
-	if dest == nil || len(bytes.TrimSpace(respBytes)) == 0 {
-		return nil
+	if dest == nil {
+		return resp.StatusCode, nil
+	}
+	if len(bytes.TrimSpace(respBytes)) == 0 {
+		return resp.StatusCode, errors.New("miru returned an empty JSON response body")
 	}
 	if err := json.Unmarshal(respBytes, dest); err != nil {
-		return fmt.Errorf("decode Miru response: %w", err)
+		return resp.StatusCode, fmt.Errorf("decode Miru response: %w", err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 func (c *Client) httpClient(allowPrivate bool) *http.Client {
@@ -308,8 +372,12 @@ func newHTTPClient(allowPrivate bool) *http.Client {
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if allowPrivate {
+		proxyFunc = http.ProxyFromEnvironment
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFunc,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       60 * time.Second,
@@ -341,22 +409,53 @@ func dialPublicOnly(ctx context.Context, dialer *net.Dialer, network, addr strin
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no IP addresses resolved for %q", host)
 	}
-	var allowed []netip.Addr
+	var v4, v6 []netip.Addr
 	for _, ip := range ips {
 		if config.IsPrivateAddr(ip) {
 			return nil, fmt.Errorf("refusing connection to private address for %q", host)
 		}
-		allowed = append(allowed, ip.Unmap())
+		clean := ip.Unmap()
+		if clean.Is4() {
+			v4 = append(v4, clean)
+		} else {
+			v6 = append(v6, clean)
+		}
 	}
+	ordered := interleaveAddrs(v4, v6)
+	perAttemptCap := dialTimeout
+	if len(ordered) > 1 {
+		perAttemptCap = perIPDialCap
+	}
+
 	var lastErr error
-	for _, ip := range allowed {
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	for _, ip := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attemptCtx, cancel := withBoundedTimeout(ctx, perAttemptCap)
+		conn, dialErr := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		cancel()
 		if dialErr == nil {
 			return conn, nil
 		}
 		lastErr = dialErr
 	}
 	return nil, lastErr
+}
+
+// interleaveAddrs alternates IPv4 and IPv6 addresses so a blackholed IPv6 path
+// cannot consume the entire dial budget before an IPv4 address is attempted.
+func interleaveAddrs(v4, v6 []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(v4)+len(v6))
+	for i := 0; i < len(v4) || i < len(v6); i++ {
+		if i < len(v4) {
+			out = append(out, v4[i])
+		}
+		if i < len(v6) {
+			out = append(out, v6[i])
+		}
+	}
+	return out
 }
 
 func refuseRedirects(_ *http.Request, _ []*http.Request) error {
@@ -385,7 +484,12 @@ func parseHTTPError(resp *http.Response, body []byte, secret string) *HTTPError 
 	httpErr := &HTTPError{
 		StatusCode:        resp.StatusCode,
 		RetryAfterSeconds: parseRetryAfterSeconds(resp.Header.Get("Retry-After")),
-		Body:              body,
+	}
+	var outcomeEnvelope struct {
+		Outcome string `json:"outcome"`
+	}
+	if json.Unmarshal(body, &outcomeEnvelope) == nil {
+		httpErr.Outcome = strings.ToLower(strings.TrimSpace(outcomeEnvelope.Outcome))
 	}
 	var problem ProblemDetails
 	if json.Unmarshal(body, &problem) == nil {

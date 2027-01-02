@@ -139,6 +139,25 @@ func TestParseTrackerConnectionValidationErrors(t *testing.T) {
 			wantForm: true,
 		},
 		{
+			name: "non-boolean allow_private_urls fails closed",
+			conn: &pluginv1.TrackerConnection{
+				BaseUrl: "http://127.0.0.1:8080",
+				ApiKey:  syntheticCredential("nonbool"),
+				Config:  mustStruct(t, map[string]any{"endpoint_id": testEndpointID, "allow_private_urls": "false"}),
+			},
+			wantField: "allow_private_urls",
+			wantForm:  true,
+		},
+		{
+			name: "non-canonical short IPv4 literal rejected",
+			conn: &pluginv1.TrackerConnection{
+				BaseUrl: "http://127.1:8080",
+				ApiKey:  syntheticCredential("shortip"),
+				Config:  mustStruct(t, map[string]any{"endpoint_id": testEndpointID, "allow_private_urls": false}),
+			},
+			wantForm: true,
+		},
+		{
 			name: "control char in api_key",
 			conn: &pluginv1.TrackerConnection{
 				BaseUrl: "https://miru.example.com",
@@ -169,10 +188,25 @@ func TestParseTrackerConnectionValidationErrors(t *testing.T) {
 }
 
 func TestParseEventPushConfig(t *testing.T) {
-	// Empty fresh install config is valid and disabled.
+	// Empty fresh install config is valid, disabled, and defaults push_session_events=false.
 	empty := ParseEventPushConfig(nil)
-	if !empty.Valid() || empty.Enabled {
-		t.Fatalf("expected empty config valid & disabled, got %+v", empty)
+	if !empty.Valid() || empty.Enabled || !empty.PushCatalogEvents || empty.PushSessionEvents {
+		t.Fatalf("expected empty config valid, disabled, catalog=true, session=false; got %+v", empty)
+	}
+
+	// Non-boolean allow_private_urls fails closed on event_push too.
+	badType := ParseEventPushConfig([]*pluginv1.ConfigEntry{{
+		Key: EventPushConfigKey,
+		Value: mustStruct(t, map[string]any{
+			"enabled":            true,
+			"miru_base_url":      "http://127.0.0.1:8080",
+			"endpoint_id":        testEndpointID,
+			"webhook_secret":     syntheticCredential("events-bad"),
+			"allow_private_urls": "false",
+		}),
+	}})
+	if badType.Valid() || badType.AllowPrivateURLs || badType.FieldErrors["allow_private_urls"] == "" {
+		t.Fatalf("expected invalid allow_private_urls to fail closed, got %+v", badType)
 	}
 
 	// Enabled without required fields yields field errors.
@@ -206,6 +240,49 @@ func TestParseEventPushConfig(t *testing.T) {
 	if !valid.Valid() || !valid.Enabled || valid.MiruBaseURL != "http://miru:8080" || valid.PushSessionEvents {
 		t.Fatalf("unexpected valid event push config: %+v", valid)
 	}
+
+	// Disabled config preserves normalized values cleanly.
+	disabled := ParseEventPushConfig([]*pluginv1.ConfigEntry{{
+		Key: EventPushConfigKey,
+		Value: mustStruct(t, map[string]any{
+			"enabled":        false,
+			"miru_base_url":  "http://miru:8080/",
+			"endpoint_id":    strings.ToUpper(testEndpointID),
+			"webhook_secret": "  " + syntheticCredential("disabled") + "  ",
+		}),
+	}})
+	if !disabled.Valid() || disabled.Enabled || disabled.MiruBaseURL != "http://miru:8080" || disabled.EndpointID != testEndpointID {
+		t.Fatalf("unexpected disabled config: %+v", disabled)
+	}
+
+	// Wrong JSON types on booleans & strings emit explicit FieldErrors.
+	wrongTypes := ParseEventPushConfig([]*pluginv1.ConfigEntry{{
+		Key: EventPushConfigKey,
+		Value: mustStruct(t, map[string]any{
+			"enabled":             true,
+			"push_catalog_events": "yes",
+			"push_session_events": 1,
+			"auth_mode":           123,
+			"miru_base_url":       456,
+			"endpoint_id":         789,
+			"webhook_secret":      true,
+		}),
+	}})
+	if wrongTypes.Valid() {
+		t.Fatalf("expected wrong types to fail")
+	}
+	for _, field := range []string{"push_catalog_events", "push_session_events", "auth_mode", "miru_base_url", "endpoint_id", "webhook_secret"} {
+		if wrongTypes.FieldErrors[field] == "" {
+			t.Fatalf("expected type error on %q, got %v", field, wrongTypes.FieldErrors)
+		}
+	}
+	badEnabled := ParseEventPushConfig([]*pluginv1.ConfigEntry{{
+		Key:   EventPushConfigKey,
+		Value: mustStruct(t, map[string]any{"enabled": "true"}),
+	}})
+	if badEnabled.Valid() || badEnabled.FieldErrors["enabled"] == "" {
+		t.Fatalf("expected non-bool enabled to fail, got %+v", badEnabled)
+	}
 }
 
 func TestURLAndRedactionHelpers(t *testing.T) {
@@ -213,12 +290,22 @@ func TestURLAndRedactionHelpers(t *testing.T) {
 	if err != nil || got != "http://[::1]:8080" {
 		t.Fatalf("IPv6 normalize = (%q, %v)", got, err)
 	}
+	// Trailing DNS dot is stripped so namespaces stay canonical.
+	dotNorm, err := NormalizeMiruBaseURL("https://Miru.Example.COM./", false)
+	if err != nil || dotNorm != "https://miru.example.com" {
+		t.Fatalf("trailing dot normalize = (%q, %v)", dotNorm, err)
+	}
+	for _, badIP := range []string{"http://127.1", "http://0x7f000001", "http://2130706433", "http://0177.0.0.1"} {
+		if _, err := NormalizeMiruBaseURL(badIP, false); err == nil {
+			t.Fatalf("expected non-canonical IPv4 %q to be rejected", badIP)
+		}
+	}
 
-	if !IsSafeWebLink("https://miru.example.com/issues?issue=1", "secret123") {
+	if !IsSafeWebLink("https://miru.example.com/issues?issue=1", "secret+123/abc") {
 		t.Fatalf("expected clean https link safe")
 	}
-	if IsSafeWebLink("https://miru.example.com/?key=secret123", "secret123") {
-		t.Fatalf("expected link carrying secret to be rejected")
+	if IsSafeWebLink("https://miru.example.com/?key=secret%2B123%2Fabc", "secret+123/abc") {
+		t.Fatalf("expected link carrying URL-escaped secret to be rejected")
 	}
 	if IsSafeWebLink("javascript:alert(1)") {
 		t.Fatalf("expected javascript: URI to be rejected")
@@ -227,11 +314,13 @@ func TestURLAndRedactionHelpers(t *testing.T) {
 		t.Fatalf("Redact did not mask secret")
 	}
 
-	if !IsPrivateAddr(netip.MustParseAddr("127.0.0.1")) ||
-		!IsPrivateAddr(netip.MustParseAddr("10.0.0.5")) ||
-		!IsPrivateAddr(netip.MustParseAddr("100.64.1.2")) ||
-		!IsPrivateAddr(netip.MustParseAddr("::1")) {
-		t.Fatalf("expected private/loopback/CGNAT addresses to be classified private")
+	for _, priv := range []string{
+		"127.0.0.1", "10.0.0.5", "100.64.1.2", "::1",
+		"0.0.0.1", "240.0.0.1", "192.0.2.10", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001:db8::1",
+	} {
+		if !IsPrivateAddr(netip.MustParseAddr(priv)) {
+			t.Fatalf("expected %s to be classified private/reserved", priv)
+		}
 	}
 	if IsPrivateAddr(netip.MustParseAddr("93.184.216.34")) {
 		t.Fatalf("expected public IPv4 not to be classified private")

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,8 +54,9 @@ func TestConfigurationChecksPingAndValidation(t *testing.T) {
 		hits.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &lastPayload)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"accepted":true,"testPing":true}`))
+		_, _ = w.Write([]byte(`{"status":"test_ping","endpointId":"` + testEventsEndpoint + `","topics":[],"relayed":false}`))
 	}))
 	defer srv.Close()
 
@@ -82,14 +85,14 @@ func TestConfigurationChecksPingAndValidation(t *testing.T) {
 		t.Fatalf("unexpected ping payload: %+v", lastPayload)
 	}
 
-	// Invalid staged config fails with field errors without network call.
+	// Invalid staged config fails with concrete message AND field errors without network call.
 	badVal, _ := structpb.NewStruct(map[string]any{"enabled": true})
 	badResp, err := s.TestConfiguration(ctx, &pluginv1.TestConfigurationRequest{
 		EditedKey: config.EventPushConfigKey,
 		Config:    []*pluginv1.ConfigEntry{{Key: config.EventPushConfigKey, Value: badVal}},
 	})
-	if err != nil || badResp.GetOk() || len(badResp.GetFieldErrors()) == 0 || hits.Load() != 1 {
-		t.Fatalf("expected invalid staged config field errors, got (%+v, %v, hits=%d)", badResp, err, hits.Load())
+	if err != nil || badResp.GetOk() || len(badResp.GetFieldErrors()) == 0 || !strings.Contains(strings.ToLower(badResp.GetMessage()), "base url") || hits.Load() != 1 {
+		t.Fatalf("expected invalid staged config concrete message + field errors, got (%+v, %v, hits=%d)", badResp, err, hits.Load())
 	}
 }
 
@@ -158,10 +161,12 @@ func TestHandleEventForwardingFilteringAndRetrySemantics(t *testing.T) {
 		t.Fatalf("unexpected session event payload: %+v", received)
 	}
 
-	// Permanent 401 drops cleanly (nil error so Silo doesn't burn shared workers retrying bad auth).
-	statusCode.Store(http.StatusUnauthorized)
-	if _, err := s.HandleEvent(ctx, &pluginv1.HandleEventRequest{EventName: sdkevents.ScanCompleted, EventId: "evt-3"}); err != nil {
-		t.Fatalf("permanent 401 should drop cleanly, got %v", err)
+	// Permanent 401, 302 redirect, and 405 drop cleanly (nil error so Silo doesn't burn shared workers).
+	for _, permCode := range []int32{http.StatusUnauthorized, http.StatusFound, http.StatusMethodNotAllowed} {
+		statusCode.Store(permCode)
+		if _, err := s.HandleEvent(ctx, &pluginv1.HandleEventRequest{EventName: sdkevents.ScanCompleted, EventId: "evt-perm"}); err != nil {
+			t.Fatalf("permanent HTTP %d should drop cleanly, got %v", permCode, err)
+		}
 	}
 
 	// Transient 503 returns error so Silo outbox retries with backoff.
@@ -216,7 +221,7 @@ func TestConfigurationCheckErrorMappings(t *testing.T) {
 		t.Fatalf("unrelated edited_key should pass, got (%+v, %v)", otherResp, err)
 	}
 
-	for _, status := range []int32{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
+	for _, status := range []int32{http.StatusFound, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		code.Store(status)
 		resp, testErr := s.TestConfiguration(ctx, &pluginv1.TestConfigurationRequest{
 			EditedKey: config.EventPushConfigKey,
@@ -225,8 +230,8 @@ func TestConfigurationCheckErrorMappings(t *testing.T) {
 		if testErr != nil || resp.GetOk() || resp.GetMessage() == "" {
 			t.Fatalf("status %d expected ok=false with message, got (%+v, %v)", status, resp, testErr)
 		}
-		if contains := len(resp.GetMessage()) > 0 && resp.GetMessage() == testEventsToken; contains {
-			t.Fatalf("secret leaked in error message")
+		if strings.Contains(resp.GetMessage(), testEventsToken) {
+			t.Fatalf("secret leaked in error message: %q", resp.GetMessage())
 		}
 	}
 
@@ -239,4 +244,54 @@ func TestConfigurationCheckErrorMappings(t *testing.T) {
 	if err != nil || unreachableResp.GetOk() || unreachableResp.GetMessage() == "" {
 		t.Fatalf("unreachable server expected ok=false, got (%+v, %v)", unreachableResp, err)
 	}
+
+	// Non-Miru 200 OK HTML response fails TestConfiguration cleanly.
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body>Hello</body></html>`))
+	}))
+	defer htmlSrv.Close()
+	htmlResp, err := s.TestConfiguration(ctx, &pluginv1.TestConfigurationRequest{
+		EditedKey: config.EventPushConfigKey,
+		Config:    eventEntries(t, htmlSrv.URL, true, true, true),
+	})
+	if err != nil || htmlResp.GetOk() || !strings.Contains(htmlResp.GetMessage(), "test_ping") {
+		t.Fatalf("non-Miru HTML 200 expected ok=false with test_ping hint, got (%+v, %v)", htmlResp, err)
+	}
+
+	// Configure with invalid enabled config logs warning without returning error.
+	badVal, _ := structpb.NewStruct(map[string]any{"enabled": true})
+	if err := s.Configure(ctx, []*pluginv1.ConfigEntry{{Key: config.EventPushConfigKey, Value: badVal}}); err != nil {
+		t.Fatalf("Configure invalid enabled config should return nil, got %v", err)
+	}
+}
+
+func TestConcurrentConfigureAndHandleEvent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	s := NewServer(miruclient.NewWithHTTPClient("0.1.0", srv.Client(), time.Now), "0.1.0", nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if (idx+j)%2 == 0 {
+					_ = s.Configure(ctx, eventEntries(t, srv.URL, j%3 != 0, true, true))
+				} else {
+					_, _ = s.HandleEvent(ctx, &pluginv1.HandleEventRequest{
+						EventId:   "evt-race",
+						EventName: sdkevents.CatalogLibraryChanged,
+					})
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +100,118 @@ func TestTargetBoundAndBodyBoundHMACSigning(t *testing.T) {
 	}
 	if capturedEventHeader != "ping" || capturedTestHeader != "true" {
 		t.Fatalf("unexpected event headers: event=%q test=%q", capturedEventHeader, capturedTestHeader)
+	}
+
+	// 3. Subpath BaseURL (e.g. behind a path-stripping reverse proxy) signs canonical /api/v1/... target!
+	subpathEP := ep
+	subpathEP.BaseURL = srv.URL + "/miru"
+	if _, err := client.GetMessages(context.Background(), subpathEP, "iss-1", "5", 25); err != nil {
+		t.Fatalf("subpath GetMessages failed: %v", err)
+	}
+	if capturedTarget != "GET /miru/api/v1/webhooks/inbound/"+clientTestEndpoint+"/issue-tracker/issues/iss-1/messages?cursor=5&limit=25" {
+		t.Fatalf("expected subpath HTTP target, got %q", capturedTarget)
+	}
+	if capturedSig != wantSig {
+		t.Fatalf("subpath HMAC must sign canonical Miru path (without /miru prefix): got %q want %q", capturedSig, wantSig)
+	}
+}
+
+func TestEventPushStrictVerificationEmptyBodyAndNilBatch(t *testing.T) {
+	var mode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "valid-ping":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"test_ping","endpointId":"` + clientTestEndpoint + `","topics":[],"relayed":false}`))
+		case "html-200":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<!doctype html><html><body>Not Miru</body></html>`))
+		case "wrong-status-202":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"test_ping","endpointId":"` + clientTestEndpoint + `"}`))
+		case "wrong-endpoint":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"test_ping","endpointId":"00000000-0000-0000-0000-000000000000"}`))
+		case "empty-200":
+			w.WriteHeader(http.StatusOK)
+		case "nil-batch":
+			body, _ := io.ReadAll(r.Body)
+			if string(body) != `{"externalIds":[]}` {
+				t.Errorf("expected empty array for nil externalIDs, got %s", string(body))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"states":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewWithHTTPClient("0.1.0", srv.Client(), time.Now)
+	ep := Endpoint{
+		BaseURL:          srv.URL,
+		EndpointID:       clientTestEndpoint,
+		Secret:           clientTestToken,
+		AuthMode:         config.AuthModeHMACSHA256,
+		AllowPrivateURLs: true,
+	}
+
+	mode = "valid-ping"
+	if resp, err := client.TestEventPush(context.Background(), ep, InboundEventPayload{Event: "ping", Source: "silo-plugin-miru"}); err != nil || resp.Status != "test_ping" {
+		t.Fatalf("valid TestEventPush failed: (%+v, %v)", resp, err)
+	}
+	for _, badMode := range []string{"html-200", "wrong-status-202", "wrong-endpoint", "empty-200"} {
+		mode = badMode
+		if _, err := client.TestEventPush(context.Background(), ep, InboundEventPayload{Event: "ping", Source: "silo-plugin-miru"}); err == nil {
+			t.Fatalf("expected TestEventPush mode=%s to fail", badMode)
+		}
+	}
+
+	// Empty 200 body fails when expecting JSON dest.
+	mode = "empty-200"
+	if _, err := client.TestTrackerConnection(context.Background(), ep); err == nil {
+		t.Fatalf("expected empty 200 body to fail JSON decode")
+	}
+
+	// Nil externalIDs slice marshals as [] rather than null.
+	mode = "nil-batch"
+	if _, err := client.GetIssues(context.Background(), ep, nil); err != nil {
+		t.Fatalf("GetIssues(nil) failed: %v", err)
+	}
+
+	// Public-only client must disable ProxyFromEnvironment so proxies cannot bypass SSRF checks.
+	realClient := New("0.1.0")
+	pubTransport := realClient.publicOnly.Transport.(*http.Transport)
+	if pubTransport.Proxy != nil {
+		t.Fatalf("expected publicOnly transport to disable Proxy")
+	}
+
+	// interleaveAddrs alternates IPv4 and IPv6 so unreachable IPv6 never starves IPv4.
+	v4 := []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("93.184.216.35")}
+	v6 := []netip.Addr{netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")}
+	ordered := interleaveAddrs(v4, v6)
+	if len(ordered) != 3 || !ordered[0].Is4() || !ordered[1].Is6() || !ordered[2].Is4() {
+		t.Fatalf("unexpected interleaved addrs: %v", ordered)
+	}
+
+	// canonicalMiruRequestURI handles nil, plain paths, and subpath-mounted URLs.
+	if canonicalMiruRequestURI(nil) != "" {
+		t.Fatalf("expected empty URI for nil URL")
+	}
+	subURL, _ := url.Parse("https://example.com/miru/api/v1/webhooks/inbound/" + clientTestEndpoint + "/issue-tracker/test")
+	if got := canonicalMiruRequestURI(subURL); got != "/api/v1/webhooks/inbound/"+clientTestEndpoint+"/issue-tracker/test" {
+		t.Fatalf("unexpected canonical URI: %q", got)
+	}
+
+	// withBoundedTimeout respects a shorter caller deadline.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	boundedCtx, boundedCancel := withBoundedTimeout(shortCtx, 10*time.Second)
+	defer boundedCancel()
+	if dl, ok := boundedCtx.Deadline(); !ok || time.Until(dl) > time.Second {
+		t.Fatalf("expected shorter caller deadline to be preserved")
 	}
 }
 
@@ -225,5 +339,16 @@ func TestClientPublicDialGuardEndpointsAndHelpers(t *testing.T) {
 	}
 	if parseRetryAfterSeconds("invalid") != 0 {
 		t.Fatalf("expected invalid Retry-After to return 0")
+	}
+
+	// Public-only client must ignore HTTP_PROXY (SSRF guard H-2) and refuse loopback even with proxy set.
+	t.Setenv("HTTP_PROXY", srv.URL)
+	t.Setenv("HTTPS_PROXY", srv.URL)
+	proxiedClient := New("0.1.0")
+	if transport, ok := proxiedClient.publicOnly.Transport.(*http.Transport); !ok || transport.Proxy != nil {
+		t.Fatalf("expected publicOnly transport to have Proxy == nil")
+	}
+	if _, err := proxiedClient.FindIssue(context.Background(), publicEP, CreateTrackerIssueRequest{SiloIssueID: "s-proxy"}); err == nil {
+		t.Fatalf("expected publicOnly client to ignore HTTP_PROXY and refuse loopback")
 	}
 }

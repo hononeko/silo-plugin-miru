@@ -26,6 +26,7 @@ const eventSourceName = "silo-plugin-miru"
 // Pusher is the narrow subset of *miruclient.Client needed by the event bridge.
 type Pusher interface {
 	PushEvent(ctx context.Context, ep miruclient.Endpoint, payload miruclient.InboundEventPayload) error
+	TestEventPush(ctx context.Context, ep miruclient.Endpoint, payload miruclient.InboundEventPayload) (miruclient.InboundWebhookReceiptResponse, error)
 }
 
 // Server serves EventConsumer and ConfigurationChecks for global event_push config.
@@ -57,9 +58,15 @@ func NewServer(pusher Pusher, pluginVersion string, logger hclog.Logger) *Server
 }
 
 // Configure stores the plugin's saved global event_push settings.
-// Always returns nil so fresh installs with empty config start cleanly.
+// Always returns nil so fresh installs with empty config start cleanly, while
+// logging a redacted warning if an enabled configuration is incomplete/invalid.
 func (s *Server) Configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
 	parsed := config.ParseEventPushConfig(entries)
+	if parsed.Enabled && !parsed.Valid() {
+		s.logger.Warn("saved Miru event_push configuration is invalid; outgoing events will be dropped until fixed",
+			"reason", firstEventValidationMessage(parsed),
+		)
+	}
 	s.mu.Lock()
 	s.settings = parsed
 	s.mu.Unlock()
@@ -67,7 +74,8 @@ func (s *Server) Configure(_ context.Context, entries []*pluginv1.ConfigEntry) e
 }
 
 // TestConfiguration validates staged event_push settings and, when enabled,
-// sends a signed test ping to Miru's ADR-006 inbound webhook endpoint.
+// sends a signed test ping to Miru's ADR-006 inbound webhook endpoint and
+// verifies HTTP 200 OK with Miru's test_ping receipt.
 func (s *Server) TestConfiguration(ctx context.Context, req *pluginv1.TestConfigurationRequest) (*pluginv1.TestConfigurationResponse, error) {
 	if edited := strings.TrimSpace(req.GetEditedKey()); edited != "" && edited != config.EventPushConfigKey {
 		return &pluginv1.TestConfigurationResponse{Ok: true}, nil
@@ -77,7 +85,7 @@ func (s *Server) TestConfiguration(ctx context.Context, req *pluginv1.TestConfig
 	if !staged.Valid() {
 		return &pluginv1.TestConfigurationResponse{
 			Ok:          false,
-			Message:     "Please fix the highlighted Miru event push settings.",
+			Message:     firstEventValidationMessage(staged),
 			FieldErrors: staged.FieldErrors,
 		}, nil
 	}
@@ -92,7 +100,7 @@ func (s *Server) TestConfiguration(ctx context.Context, req *pluginv1.TestConfig
 		PluginVersion: s.pluginVersion,
 		OccurredAt:    s.now().UTC().Format(time.RFC3339),
 	}
-	if err := s.pusher.PushEvent(ctx, eventEndpointOf(staged), payload); err != nil {
+	if _, err := s.pusher.TestEventPush(ctx, eventEndpointOf(staged), payload); err != nil {
 		return &pluginv1.TestConfigurationResponse{
 			Ok:      false,
 			Message: mapConfigTestError(err, staged.WebhookSecret),
@@ -134,7 +142,7 @@ func (s *Server) HandleEvent(ctx context.Context, req *pluginv1.HandleEventReque
 	var httpErr *miruclient.HTTPError
 	if errors.As(err, &httpErr) && isPermanentEventError(httpErr.StatusCode) {
 		// Drop permanent configuration errors instead of saturating Silo's shared event workers.
-		s.logger.Warn("dropping Silo event push after permanent Miru client error",
+		s.logger.Warn("dropping Silo event push after permanent Miru HTTP response",
 			"event", eventName,
 			"status", httpErr.StatusCode,
 			"detail", config.Redact(httpErr.Detail, cfg.WebhookSecret),
@@ -154,6 +162,28 @@ func eventEndpointOf(cfg config.EventPushSettings) miruclient.Endpoint {
 		AuthMode:         cfg.AuthMode,
 		AllowPrivateURLs: cfg.AllowPrivateURLs,
 	}
+}
+
+func firstEventValidationMessage(s config.EventPushSettings) string {
+	if s.FormError != "" {
+		return s.FormError
+	}
+	orderedKeys := []string{
+		"miru_base_url",
+		"endpoint_id",
+		"webhook_secret",
+		"auth_mode",
+		"allow_private_urls",
+		"enabled",
+		"push_catalog_events",
+		"push_session_events",
+	}
+	for _, key := range orderedKeys {
+		if msg, ok := s.FieldErrors[key]; ok && msg != "" {
+			return msg
+		}
+	}
+	return "Miru event push settings are invalid."
 }
 
 func shouldForwardEvent(name string, cfg config.EventPushSettings) bool {
@@ -249,9 +279,13 @@ func nonEmptyMap(m map[string]any) map[string]any {
 }
 
 func isPermanentEventError(code int) bool {
+	if code >= 300 && code < 400 {
+		return true
+	}
 	return code == http.StatusBadRequest ||
 		code == http.StatusUnauthorized ||
 		code == http.StatusForbidden ||
+		code == http.StatusMethodNotAllowed ||
 		code == http.StatusRequestEntityTooLarge ||
 		code == http.StatusUnsupportedMediaType
 }
@@ -259,11 +293,18 @@ func isPermanentEventError(code int) bool {
 func mapConfigTestError(err error, secret string) string {
 	var httpErr *miruclient.HTTPError
 	if !errors.As(err, &httpErr) {
+		msg := config.Redact(strings.TrimSpace(err.Error()), secret)
+		if strings.Contains(msg, "test ping") || strings.Contains(msg, "empty JSON") || strings.Contains(msg, "decode Miru response") {
+			return "The target URL did not return a valid Miru inbound webhook test_ping response. Verify the Miru Base URL and endpoint ID."
+		}
 		return "Could not reach Miru. Check the Miru Base URL and network connectivity."
+	}
+	if httpErr.StatusCode >= 300 && httpErr.StatusCode < 400 {
+		return "Miru returned an HTTP redirect, which is not followed for webhook credentials. Update the Miru Base URL to its final scheme and host."
 	}
 	switch httpErr.StatusCode {
 	case http.StatusUnauthorized:
-		return "Miru rejected the webhook secret or signature. Verify endpoint ID, secret, and auth mode."
+		return "Miru rejected the webhook secret or signature. Verify endpoint ID, secret, and auth mode (silo_v1 endpoints are not compatible; use miru_v1 or bearer_token)."
 	case http.StatusForbidden:
 		return "Miru denied access to this inbound webhook endpoint."
 	case http.StatusNotFound:

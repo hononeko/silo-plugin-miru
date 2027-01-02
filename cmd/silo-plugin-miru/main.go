@@ -5,7 +5,9 @@ package main
 
 import (
 	_ "embed"
+	"encoding/json"
 	"os"
+	"strings"
 
 	"github.com/hashicorp/go-hclog"
 
@@ -22,19 +24,33 @@ var manifestJSON []byte
 // version replaces the embedded manifest version when set via -ldflags "-X main.version=...".
 var version string
 
+func effectiveVersion(buildVersion string, rawManifest []byte) string {
+	if v := strings.TrimSpace(buildVersion); v != "" {
+		return v
+	}
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(rawManifest, &meta) == nil {
+		return strings.TrimSpace(meta.Version)
+	}
+	return ""
+}
+
 func main() {
+	resolvedVersion := effectiveVersion(version, manifestJSON)
 	logger := hclog.New(&hclog.LoggerOptions{
 		Name:   "silo-plugin-miru",
 		Output: os.Stderr,
 		Level:  hclog.Info,
 	})
-	client := miruclient.New(version)
+	client := miruclient.New(resolvedVersion)
 	trackerSrv := tracker.NewServer(client)
-	eventsSrv := events.NewServer(client, version, logger)
+	eventsSrv := events.NewServer(client, resolvedVersion, logger)
 
 	sdkruntime.ServeManifestWithOptions(
 		manifestJSON,
-		version,
+		resolvedVersion,
 		sdkruntime.CapabilityServers{
 			EventConsumer: eventsSrv,
 		},
