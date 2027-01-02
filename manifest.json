@@ -1,0 +1,272 @@
+{
+  "plugins": [
+    {
+      "manifest": {
+        "plugin_id": "hononeko.miru",
+        "version": "0.2.0",
+        "silo_api_version": "v1",
+        "supported_platforms": [
+          {
+            "os": "linux",
+            "arch": "amd64"
+          },
+          {
+            "os": "linux",
+            "arch": "arm64"
+          },
+          {
+            "os": "darwin",
+            "arch": "arm64"
+          }
+        ],
+        "capabilities": [
+          {
+            "type": "issue_tracker.v1",
+            "id": "miru",
+            "display_name": "Miru",
+            "description": "Mirrors Silo reported issues, status updates, and comments bidirectionally with Miru.",
+            "config_schema": [
+              {
+                "key": "connection",
+                "title": "Miru Issue Tracker",
+                "description": "Connect to a Miru inbound webhook endpoint scoped to this Silo server with reported_issues enabled.",
+                "json_schema": "{\"type\":\"object\",\"properties\":{\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"allow_private_urls\":{\"type\":\"boolean\"}},\"required\":[\"endpoint_id\"],\"additionalProperties\":false}",
+                "admin_form": {
+                  "fields": [
+                    {
+                      "key": "endpoint_id",
+                      "label": "Miru Inbound Endpoint ID",
+                      "description": "UUID of the Miru inbound webhook endpoint bound to this Silo server (with reported_issues enabled).",
+                      "control": 1,
+                      "placeholder": "00000000-0000-4000-8000-000000000000",
+                      "required": true
+                    },
+                    {
+                      "key": "auth_mode",
+                      "label": "Authentication mode",
+                      "description": "Match the auth mode on the Miru inbound endpoint (uses miru_v1 HMAC or bearer_token; silo_v1 server notification channels are not compatible).",
+                      "control": 6,
+                      "default_value": "hmac_sha256",
+                      "options": [
+                        {
+                          "value": "hmac_sha256",
+                          "label": "HMAC-SHA256 — miru_v1 (recommended)"
+                        },
+                        {
+                          "value": "bearer_token",
+                          "label": "Bearer token"
+                        }
+                      ]
+                    },
+                    {
+                      "key": "allow_private_urls",
+                      "label": "Allow private/LAN Miru URLs",
+                      "description": "Permit loopback, RFC 1918, and internal Docker/Kubernetes Miru addresses.",
+                      "control": 5,
+                      "default_value": true
+                    }
+                  ]
+                }
+              }
+            ],
+            "issue_tracker": {
+              "matches_reporters_by_email": true,
+              "relays_messages": true,
+              "reports_status_generations": true
+            }
+          },
+          {
+            "type": "event_consumer.v1",
+            "id": "miru-events",
+            "display_name": "Miru Real-Time Event Push",
+            "description": "Pushes signed catalog, scan, and playback session wakeups to Miru's inbound webhook receiver.",
+            "subscriptions": [
+              "catalog.library.changed",
+              "catalog.item.changed",
+              "scan.completed",
+              "session.started",
+              "session.paused",
+              "session.resumed",
+              "session.stopped"
+            ]
+          }
+        ],
+        "global_config_schema": [
+          {
+            "key": "event_push",
+            "title": "Miru Event Push",
+            "description": "Optional real-time catalog and session wakeup push into Miru's ADR-006 inbound webhook receiver.",
+            "json_schema": "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"miru_base_url\":{\"type\":\"string\",\"maxLength\":2048},\"endpoint_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$\"},\"webhook_secret\":{\"type\":\"string\",\"maxLength\":1024},\"auth_mode\":{\"type\":\"string\",\"enum\":[\"hmac_sha256\",\"bearer_token\"]},\"push_catalog_events\":{\"type\":\"boolean\"},\"push_session_events\":{\"type\":\"boolean\"},\"allow_private_urls\":{\"type\":\"boolean\"}},\"if\":{\"properties\":{\"enabled\":{\"const\":true}},\"required\":[\"enabled\"]},\"then\":{\"required\":[\"miru_base_url\",\"endpoint_id\",\"webhook_secret\"]},\"additionalProperties\":false}",
+            "admin_form": {
+              "fields": [
+                {
+                  "key": "enabled",
+                  "label": "Enable event push",
+                  "description": "Forward Silo catalog, scan, and session events to Miru's inbound webhook receiver.",
+                  "control": 5,
+                  "default_value": false
+                },
+                {
+                  "key": "miru_base_url",
+                  "label": "Miru Base URL",
+                  "description": "Base URL of your Miru instance (for example https://miru.example.com or http://miru:8080).",
+                  "control": 1,
+                  "placeholder": "https://miru.example.com",
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "endpoint_id",
+                  "label": "Miru Inbound Endpoint ID",
+                  "description": "UUID of the Miru inbound webhook endpoint (classifier: silo) bound to this Silo server.",
+                  "control": 1,
+                  "placeholder": "00000000-0000-4000-8000-000000000000",
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "webhook_secret",
+                  "label": "Miru Webhook Secret",
+                  "description": "Secret issued by Miru for this inbound webhook endpoint.",
+                  "control": 3,
+                  "secret": true,
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "auth_mode",
+                  "label": "Authentication mode",
+                  "description": "Match the auth mode on the Miru inbound endpoint (uses miru_v1 HMAC or bearer_token; silo_v1 server notification channels are not compatible).",
+                  "control": 6,
+                  "default_value": "hmac_sha256",
+                  "options": [
+                    {
+                      "value": "hmac_sha256",
+                      "label": "HMAC-SHA256 — miru_v1 (recommended)"
+                    },
+                    {
+                      "value": "bearer_token",
+                      "label": "Bearer token"
+                    }
+                  ],
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "push_catalog_events",
+                  "label": "Push library \u0026 scan changes",
+                  "description": "Forward catalog.library.changed, catalog.item.changed, and scan.completed wakeups.",
+                  "control": 5,
+                  "default_value": true,
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "push_session_events",
+                  "label": "Push playback session events",
+                  "description": "Forward session.started, session.paused, session.resumed, and session.stopped wakeups (requires Miru with live_sessions topic support).",
+                  "control": 5,
+                  "default_value": false,
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "key": "allow_private_urls",
+                  "label": "Allow private/LAN Miru URLs",
+                  "description": "Permit loopback, RFC 1918, and internal Docker/Kubernetes Miru addresses.",
+                  "control": 5,
+                  "default_value": true,
+                  "show_when": [
+                    {
+                      "field": "enabled",
+                      "equals": [
+                        "true"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "check_before_save": true,
+            "destination_fields": [
+              "miru_base_url",
+              "endpoint_id",
+              "allow_private_urls"
+            ]
+          }
+        ],
+        "metadata": {
+          "configuration_check": true
+        },
+        "category": "Monitoring/Miru",
+        "presentation": {
+          "display_name": "Miru Companion",
+          "summary": "Bidirectional issue tracking and real-time catalog/session event push for Miru.",
+          "description_markdown": "Connects Silo to [Miru](https://hononeko.app/miru/) with two optional capabilities:\n\n- **Bidirectional Issue Tracking (`issue_tracker.v1`):** Mirrors Silo reported issues, monotonic status updates, admin notes, and reporter comments with Miru.\n- **Real-Time Event Push (`event_consumer.v1`):** Sends signed catalog, scan, and playback session wakeups to Miru's inbound webhook receiver.",
+          "setup_markdown": "1. In **Miru → Admin → Integrations**, click **Pair companion plugin** on your Silo card (recommended when using an unscoped Silo admin key).\n2. Or pair manually: in **Miru → Admin → Webhooks**, create a Silo-bound inbound endpoint (`classifier: silo`, auth `hmac_sha256` with `miru_v1` or `bearer_token` — do not reuse Silo's `silo_v1` server notification channel), then paste your Miru base URL, Endpoint ID, and secret into **Settings → Issues → Issue trackers** and optional **Miru Event Push** settings.",
+          "homepage_url": "https://hononeko.app/miru/",
+          "source_url": "https://github.com/hononeko/silo-plugin-miru",
+          "support_url": "https://github.com/hononeko/silo-plugin-miru/issues",
+          "changelog_url": "https://github.com/hononeko/silo-plugin-miru/releases",
+          "publisher_name": "hononeko",
+          "publisher_url": "https://github.com/hononeko",
+          "license_spdx": "Apache-2.0"
+        }
+      },
+      "repo_url": "https://github.com/hononeko/silo-plugin-miru",
+      "checksums_url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/checksums.txt",
+      "binaries": {
+        "darwin/arm64": {
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-darwin-arm64",
+          "checksum": "b8411a1750ce2468f6b4afce3965c8a95717da10d14f03adfd417ed356768e09"
+        },
+        "linux/amd64": {
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-linux-amd64",
+          "checksum": "95f1e16d6a925986597c019749d31c1ccc3f6d3b8a805e25959f489a2e1ec9b4"
+        },
+        "linux/arm64": {
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-linux-arm64",
+          "checksum": "342e172775d703525e782bcf20b38fefbf1dfd88d1b12e1eba8b1e1e34718dda"
+        }
+      },
+      "tag": "v0.2.0",
+      "source_commit": "74fda64999cdec821a93dc3655c4aad864939bc3480d7c0295675948f23062a4"
+    }
+  ]
+}
