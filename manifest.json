@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "hononeko.miru",
-        "version": "0.2.0",
+        "version": "0.2.1",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -250,23 +250,23 @@
         }
       },
       "repo_url": "https://github.com/hononeko/silo-plugin-miru",
-      "checksums_url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/checksums.txt",
+      "checksums_url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.1/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-darwin-arm64",
-          "checksum": "b8411a1750ce2468f6b4afce3965c8a95717da10d14f03adfd417ed356768e09"
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.1/plugin-darwin-arm64",
+          "checksum": "04738c76b4d41ae2a0f49e70375cd6bf3315ec8ac62b9cbd063e893d00eaeace"
         },
         "linux/amd64": {
-          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-linux-amd64",
-          "checksum": "95f1e16d6a925986597c019749d31c1ccc3f6d3b8a805e25959f489a2e1ec9b4"
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.1/plugin-linux-amd64",
+          "checksum": "be7e5ce8516d5c0e8e7cb07f4824b838b535166594f6e705e3d0dc8668e6e16b"
         },
         "linux/arm64": {
-          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.0/plugin-linux-arm64",
-          "checksum": "342e172775d703525e782bcf20b38fefbf1dfd88d1b12e1eba8b1e1e34718dda"
+          "url": "https://github.com/hononeko/silo-plugin-miru/releases/download/v0.2.1/plugin-linux-arm64",
+          "checksum": "5c80b32d6c09ee8f72267729f95027ce605f0e2a44ed0e6129a55ab6811181ab"
         }
       },
-      "tag": "v0.2.0",
-      "source_commit": "74fda64999cdec821a93dc3655c4aad864939bc3480d7c0295675948f23062a4"
+      "tag": "v0.2.1",
+      "source_commit": "16e71b5b3cfc88a0782e77b2ce403cd9793ffc6d1667e66f76a88b3d06182759"
     }
   ]
 }
